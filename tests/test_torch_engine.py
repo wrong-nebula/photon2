@@ -6,9 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
 from photon2.backends import Gemini4InteractionsBackend
 from photon2.prefix_compiler import CanonicalPrefixCompiler
@@ -828,6 +829,82 @@ def test_layer_selective_retrieval_tiering_conserves_mass_and_reduces_kv_transfe
     engine.set_layer_tiering(None)
     warm_uniform = engine.forward_compiled(compiled, top_k_evidence=6, audit_breakers=False)
     assert warm_uniform.layer_tier_kv_reduction_pct == 0.0
+
+    engine.detach()
+    assert compute_model_weight_fingerprint(model) == fp_before
+
+
+def test_hybrid_lexical_and_inflight_semantic_tier0_routing_zero_overlap(tmp_path: Path) -> None:
+    """Verify in-flight Tier 0 `<q, k_summary>` semantic routing rescues zero-keyword-overlap queries."""
+    torch.manual_seed(404)
+    model = MiniFrozenTransformer(
+        vocab_size=1024, d_model=64, n_layers=4, n_heads=4, n_kv_heads=2, rope_layout=RoPELayout.POST_ROPE
+    )
+    model.eval()
+    fp_before = compute_model_weight_fingerprint(model)
+
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=32)
+    doc = _make_manual_doc()
+    # Commit prefix using a normal query
+    p_cold = compiler.compile(
+        config=ModelConfig(model="mini-sem-4l"),
+        system_instruction="Use only the ops manual.",
+        user_query="What cipher does Geneva treasury issue?",
+        documents=[doc],
+    )
+    # Paraphrased query with ZERO lexical overlap with the handbook!
+    p_zero_overlap = compiler.compile(
+        config=ModelConfig(model="mini-sem-4l"),
+        system_instruction="Use only the ops manual.",
+        user_query="xyzzy_paraphrase_alpha_omega_synonym_question",
+        documents=[doc],
+    )
+
+    cache = ImplicitRadixCache(
+        n_kv_heads=4 * 2,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=32,
+        ssd_cache_dir=tmp_path / "sem_ssd",
+        encrypt_ssd=True,
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+
+    # Cold commit
+    cold = engine.forward_compiled(p_cold, top_k_evidence=0, audit_breakers=True)
+    assert cold.zero_breaker_violations == 0
+
+    # Lexical-only on zero-overlap query promotes ZERO evidence blocks (only sink block 0!)
+    lex_only = engine.forward_compiled(p_zero_overlap, top_k_evidence=4, semantic_top_k=0, audit_breakers=False)
+    assert lex_only.telemetry.cache_tier == CacheTier.VRAM
+    assert lex_only.semantic_promoted_block_indices == ()
+    assert len(lex_only.promoted_block_indices) <= 1
+
+    # Hybrid Lexical + Semantic Tier 0 Routing discovers & promotes raw blocks with zero extra passes!
+    hybrid = engine.forward_compiled(p_zero_overlap, top_k_evidence=4, semantic_top_k=3, audit_breakers=False)
+    assert hybrid.telemetry.cache_tier == CacheTier.VRAM
+    assert len(hybrid.semantic_promoted_block_indices) == 3
+    assert set(hybrid.semantic_promoted_block_indices).issubset(set(hybrid.promoted_block_indices))
+    assert 0 in hybrid.promoted_block_indices  # Block 0 sink automatically pinned!
+
+    # Verify exact disjoint inclusion-exclusion after promote_semantic_blocks (zero double-counting!)
+    match = cache.match_prefix(p_zero_overlap)
+    assert match.node is not None
+    sp = cache.fork_query(match, p_zero_overlap, top_k_evidence=0, build_non_critical_tier=True)
+    promoted = cache.promote_semantic_blocks(sp, [2, 5])
+    assert 2 in promoted and 5 in promoted
+    bg_blocks = {b for s in sp.compressed_background for b in s.block_indices}
+    prom_blocks = set(sp.promoted_block_indices)
+    assert bg_blocks.isdisjoint(prom_blocks)
+    assert (bg_blocks | prom_blocks) == set(range(match.matched_blocks))
+    sp.release()
+
+    # Also works cleanly inside O(1) autoregressive `generate_tokens()`
+    dec = engine.generate_tokens(p_zero_overlap, max_new_tokens=4, top_k_evidence=2, semantic_top_k=2)
+    assert dec.decode_steps == 4
+    assert len(dec.semantic_promoted_block_indices) == 2
 
     engine.detach()
     assert compute_model_weight_fingerprint(model) == fp_before

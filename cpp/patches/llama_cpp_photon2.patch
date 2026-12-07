@@ -1,0 +1,302 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0000000..1111111 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -148,7 +148,8 @@ option(LLAMA_TESTS_INSTALL   "llama: install tests" ON)
+ # 3rd party libs
+ option(LLAMA_OPENSSL         "llama: use openssl to support HTTPS" ON)
+ option(LLAMA_SUBPROCESS      "llama-common: use subprocess, required by server tools and server router mode" ${LLAMA_SUBPROCESS_DEFAULT})
+ option(LLAMA_LLGUIDANCE      "llama-common: include LLGuidance library for structured output in common utils" OFF)
++option(LLAMA_PHOTON2         "llama: enable IPC-PHOTON v1 hierarchical radix KV cache bridge" OFF)
+ 
+ # Required for relocatable CMake package
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
+@@ -228,6 +229,12 @@ if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
+     # ... otherwise assume ggml is added by a parent CMakeLists.txt
+ endif()
+ 
++if (LLAMA_PHOTON2)
++    set(PHOTON2_BUILD_TESTS  OFF CACHE BOOL "" FORCE)
++    set(PHOTON2_BUILD_SHARED OFF CACHE BOOL "" FORCE)
++    add_subdirectory(third_party/photon2/cpp photon2_build)
++endif()
++
+ #
+ # build the library
+ #
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 0000000..1111111 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -74,6 +74,11 @@ target_compile_features (llama PRIVATE cxx_std_17) # don't bump
+ find_package(Threads REQUIRED)
+ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+ 
++if (LLAMA_PHOTON2)
++    target_link_libraries(llama PRIVATE photon2::ggml)
++    target_compile_definitions(llama PRIVATE LLAMA_USE_PHOTON2=1)
++endif()
++
+ if (BUILD_SHARED_LIBS)
+     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 0000000..1111111 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -10,6 +10,10 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#ifdef LLAMA_USE_PHOTON2
++namespace photon2 { class LlamaPhoton2Hook; }
++#endif
++
+ struct llama_cparams;
+ struct llama_hparams;
+ struct llama_model;
+@@ -253,6 +257,12 @@ public:
+ 
+     std::vector<uint32_t> get_layer_ids() const;
+     ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
++    bool          get_v_trans() const { return v_trans; }
++
++#ifdef LLAMA_USE_PHOTON2
++    void set_photon2_hook(photon2::LlamaPhoton2Hook * hook) { photon2_hook = hook; }
++#endif
+ 
+     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+ 
+@@ -352,5 +362,9 @@ private:
+         std::vector<ggml_tensor *> v_stream;
+     };
+ 
+     bool v_trans = false;
++
++#ifdef LLAMA_USE_PHOTON2
++    photon2::LlamaPhoton2Hook * photon2_hook = nullptr;
++#endif
+ };
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 0000000..1111111 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -8,6 +8,10 @@
+ #include "llama-model.h"
+ #include "llama-context.h"
+ 
++#ifdef LLAMA_USE_PHOTON2
++#include "llama_photon2_hook.hpp"
++#endif
++
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
+@@ -612,6 +616,14 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+     return layers[it->second].k;
+ }
+ 
++ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
++    const auto it = map_layer_ids.find(il);
++    if (it == map_layer_ids.end()) {
++        return nullptr;
++    }
++    return layers[it->second].v;
++}
++
+ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+     const uint32_t n_tokens = ubatch->n_tokens;
+ 
+@@ -625,4 +637,24 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
+     // ... upstream causal / SWA / sequence mask population into `dst` ...
+ 
+     ggml_backend_tensor_set(dst, data_f32.data(), 0, ggml_nbytes(dst));
++
++#ifdef LLAMA_USE_PHOTON2
++    if (photon2_hook != nullptr && ubatch != nullptr && n_tokens > 0) {
++        // Inject additive Tier 0 Semigroup log(m) mass bias into visible mask cells
++        // before ggml_flash_attn_ext / ggml_soft_max_ext runs.
++        std::vector<uint8_t> host_mask(ggml_nbytes(dst));
++        ggml_backend_tensor_get(dst, host_mask.data(), 0, host_mask.size());
++
++        photon2::GgmlTensorView mask_view{};
++        if (photon2::ggml_tensor_to_view(dst, &mask_view, host_mask.data())) {
++            for (uint32_t row = 0; row < n_tokens; ++row) {
++                if (ubatch->n_seq_id && ubatch->n_seq_id[row] > 0 && ubatch->seq_id && ubatch->seq_id[row]) {
++                    const int32_t sid = ubatch->seq_id[row][0];
++                    photon2_hook->inject_kq_mask_bias(sid, /*layer_idx=*/0u, mask_view, 1u, row);
++                }
++            }
++            ggml_backend_tensor_set(dst, host_mask.data(), 0, host_mask.size());
++        }
++    }
++#endif
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 0000000..1111111 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -16,6 +16,13 @@
+ #include <memory>
+ #include <vector>
+ 
++#ifdef LLAMA_USE_PHOTON2
++namespace photon2 {
++struct LlamaHookConfig;
++class  LlamaPhoton2Hook;
++}
++#endif
++
+ struct llama_model;
+ class llama_batch_allocr;
+ class llama_moe_cache;
+@@ -795,6 +802,11 @@ struct llama_context {
+     int encode(const llama_batch & batch_inp);
+     int decode(const llama_batch & batch_inp);
+ 
++#ifdef LLAMA_USE_PHOTON2
++    bool init_photon2_cache(const photon2::LlamaHookConfig & cfg);
++    photon2::LlamaPhoton2Hook * get_photon2_hook() const;
++#endif
++
+     //
+     // state save/load
+     //
+@@ -915,4 +927,8 @@ public:
+     // reserve a graph with a dummy ubatch of the specified size
+     ggml_cgraph * graph_reserve(
+         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_output);
++
++#ifdef LLAMA_USE_PHOTON2
++    std::unique_ptr<photon2::LlamaPhoton2Hook> photon2_hook;
++#endif
+ };
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0000000..1111111 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -11,6 +11,11 @@
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
++#ifdef LLAMA_USE_PHOTON2
++#include "llama-kv-cache.h"
++#include "llama_photon2_hook.hpp"
++#endif
++
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
+@@ -1220,6 +1225,111 @@ int llama_context::decode(const llama_batch & batch_inp) {
+     return decode(llama_batch_ext(batch_inp));
+ }
+ 
++#ifdef LLAMA_USE_PHOTON2
++bool llama_context::init_photon2_cache(const photon2::LlamaHookConfig & cfg_in) {
++    photon2::LlamaHookConfig cfg = cfg_in;
++    const auto & hparams = model.hparams;
++    cfg.shape.n_layers   = hparams.n_layer;
++    cfg.shape.n_heads_kv = hparams.n_head_kv();
++    cfg.shape.head_dim   = hparams.n_embd_head_k;
++    cfg.shape.rope_theta = hparams.rope_freq_base_train;
++
++    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
++    if (kv != nullptr) {
++        cfg.kv_dtype = (kv->type_k() == GGML_TYPE_F32) ? photon2::GgmlKvDtype::F32
++                                                       : photon2::GgmlKvDtype::F16;
++        cfg.k_layout = photon2::KvTensorLayout::LlamaRowMajor;
++        cfg.v_layout = kv->get_v_trans() ? photon2::KvTensorLayout::LlamaTransposedV
++                                         : photon2::KvTensorLayout::LlamaRowMajor;
++    }
++
++    auto hook = std::make_unique<photon2::LlamaPhoton2Hook>(cfg);
++    if (!hook->is_ready()) {
++        return false;
++    }
++    if (kv != nullptr) {
++        kv->set_photon2_hook(hook.get());
++    }
++    photon2_hook = std::move(hook);
++    return true;
++}
++
++photon2::LlamaPhoton2Hook * llama_context::get_photon2_hook() const {
++    return photon2_hook.get();
++}
++
++// Helper called by server / prompt-eval frontends around `llama_context::decode`:
++//   1. On prompt hit: `photon2_hook->restore_prefix_for_slot(...)` restores Semigroup
++//      background + Byte-Engram promoted raw blocks directly into strided `k`/`v`
++//      storage and registers `log(m)` bias for `set_input_kq_mask`, allowing the
++//      caller to slice `batch` to only the trailing `recompute_tokens`.
++//   2. After prompt prefill: `photon2_hook->capture_kv_cache_block(...)` +
++//      `photon2_hook->commit_evaluated_prefix(...)` spills left-aligned blocks to
++//      Tier 0 VRAM Semigroup summaries and Tier 2 NVMe `.pk8v4`.
++static p2_status_t llama_photon2_sync_restore(
++    llama_context & lctx,
++    int32_t seq_id,
++    const photon2::Hash128 & ns_hash,
++    const llama_token * tokens,
++    uint32_t n_tokens,
++    const std::string & query_text,
++    const llama_token * query_tokens,
++    uint32_t n_query_tokens,
++    uint32_t dst_cell_offset,
++    photon2::SlotRestoreResult * out_res
++) {
++    auto * hook = lctx.get_photon2_hook();
++    auto * kv   = dynamic_cast<llama_kv_cache *>(lctx.get_memory());
++    if (!hook || !kv || !out_res) {
++        return P2_ERR_INVALID_ARG;
++    }
++
++    const uint32_t n_layers = hook->config().shape.n_layers;
++    const uint32_t stream   = kv->get_stream(seq_id);
++
++    std::vector<std::vector<uint8_t>> host_k(n_layers), host_v(n_layers);
++    std::vector<photon2::GgmlTensorView> k_views(n_layers), v_views(n_layers);
++    std::vector<ggml_tensor *> k_devs(n_layers, nullptr), v_devs(n_layers, nullptr);
++
++    for (uint32_t il = 0; il < n_layers; ++il) {
++        ggml_tensor * tk = kv->get_k_storage(static_cast<int32_t>(il));
++        ggml_tensor * tv = kv->get_v_storage(static_cast<int32_t>(il));
++        if (!tk || !tv) return P2_ERR_INVALID_ARG;
++        k_devs[il] = tk;
++        v_devs[il] = tv;
++        host_k[il].resize(ggml_nbytes(tk));
++        host_v[il].resize(ggml_nbytes(tv));
++        if (!photon2::ggml_tensor_to_view(tk, &k_views[il], host_k[il].data()) ||
++            !photon2::ggml_tensor_to_view(tv, &v_views[il], host_v[il].data())) {
++            return P2_ERR_INVALID_ARG;
++        }
++    }
++
++    const p2_status_t st = hook->restore_prefix_for_slot(
++        seq_id,
++        ns_hash,
++        tokens,
++        n_tokens,
++        query_text,
++        query_tokens,
++        n_query_tokens,
++        k_views,
++        v_views,
++        dst_cell_offset,
++        stream,
++        out_res);
++    if (st != P2_OK || !out_res->hit) {
++        return st;
++    }
++
++    for (uint32_t il = 0; il < n_layers; ++il) {
++        ggml_backend_tensor_set(k_devs[il], host_k[il].data(), 0, host_k[il].size());
++        ggml_backend_tensor_set(v_devs[il], host_v[il].data(), 0, host_v[il].size());
++    }
++    return P2_OK;
++}
++#endif
++
+ //
+ // state save/load
+ //

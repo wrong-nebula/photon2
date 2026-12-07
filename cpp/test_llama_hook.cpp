@@ -1,0 +1,741 @@
+/*
+ * Copyright 2026 photon2 Contributors
+ * Licensed under the Apache License, Version 2.0 (Apache-2.0)
+ *
+ * End-to-end C++17 integration test for the upstream `llama.cpp` / GGML hook
+ * (`llama_photon2_hook.hpp/.cpp` + `photon2_ggml_adapter.hpp/.cpp` + `photon2_core.c`).
+ *
+ * Verifies:
+ *   1. Real strided GGML-layout (`nb[0..3]` padded, F16/F32, row-major K & transposed V)
+ *      capture -> k8v4 NVMe spill -> write-back parity + canary padding integrity
+ *   2. Zero-Python C++17 64-bit Byte-Engram (`p2_hash_bytes_64`) needle discovery,
+ *      2-hop bridge expansion, Block 0 sink pinning, & right-neighbor continuation guard
+ *   3. `kq_mask` additive `log(m)` bias injection (F16 & F32, preserving -INFINITY)
+ *   4. Exact per-layer inclusion-exclusion mass conservation + Layer-Selective Retrieval
+ *      Tiering (`critical_layers`) KV slot reduction & single-pass NVMe reads
+ *   5. Concurrent multi-slot (`llama_seq_id` x 4 streams) thread safety under 4 threads
+ */
+
+#include "llama_photon2_hook.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK_TRUE(cond, msg)                                                           \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << " (" << (msg)      \
+                      << ")\n";                                                         \
+            ++g_failures;                                                               \
+            return false;                                                               \
+        }                                                                               \
+    } while (0)
+
+struct TempDirGuard {
+    std::filesystem::path path;
+
+    explicit TempDirGuard(const std::string &tag) {
+        std::random_device rd;
+        std::ostringstream oss;
+        oss << "photon2_llama_hook_test_" << tag << "_" << std::hex << rd() << "_" << rd();
+        path = std::filesystem::temp_directory_path() / oss.str();
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+double cosine_similarity(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = static_cast<double>(a[i]);
+        const double y = static_cast<double>(b[i]);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    const double denom = std::sqrt(na) * std::sqrt(nb);
+    return (denom > 1e-12) ? (dot / denom) : 0.0;
+}
+
+std::vector<float> make_synthetic(size_t count, uint32_t seed, float scale = 1.0f) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> out(count);
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = dist(rng);
+    }
+    return out;
+}
+
+/** Allocate a strided GGML tensor filled with a `0xA5` canary in all padding bytes. */
+struct PaddedGgmlBuffer {
+    std::vector<uint8_t> raw;
+    photon2::GgmlTensorView view{};
+    size_t row_pad = 0u;
+    size_t plane_pad = 0u;
+
+    PaddedGgmlBuffer(
+        photon2::GgmlKvDtype dtype,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ne2,
+        size_t row_pad_bytes,
+        size_t plane_pad_bytes
+    )
+        : row_pad(row_pad_bytes), plane_pad(plane_pad_bytes) {
+        view = photon2::make_ggml_tensor_view(
+            dtype, ne0, ne1, ne2, 1, nullptr, row_pad_bytes, plane_pad_bytes);
+        raw.assign(view.nb[3], 0xA5u);
+        view.data = raw.data();
+    }
+
+    bool verify_canary_intact() const {
+        const size_t elem_sz = (view.dtype == photon2::GgmlKvDtype::F16) ? 2u : 4u;
+        const size_t active_row_bytes = static_cast<size_t>(view.ne[0]) * elem_sz;
+        const size_t active_plane_bytes = static_cast<size_t>(view.ne[1]) * view.nb[1];
+        for (int64_t p = 0; p < view.ne[2]; ++p) {
+            const size_t p_off = static_cast<size_t>(p) * view.nb[2];
+            for (int64_t r = 0; r < view.ne[1]; ++r) {
+                const size_t r_off = p_off + static_cast<size_t>(r) * view.nb[1];
+                for (size_t k = active_row_bytes; k < view.nb[1]; ++k) {
+                    if (raw[r_off + k] != 0xA5u) return false;
+                }
+            }
+            for (size_t k = active_plane_bytes; k < view.nb[2]; ++k) {
+                if (raw[p_off + k] != 0xA5u) return false;
+            }
+        }
+        return true;
+    }
+};
+
+/* ---------- Test 1: Strided GGML F16/F32 Capture, Transposed V, & Write-Back ---------- */
+
+bool test_strided_ggml_capture_and_writeback() {
+    TempDirGuard tmp("strided_ggml");
+    const std::string ssd_dir = tmp.path.string();
+
+    constexpr uint32_t n_layers = 2u;
+    constexpr uint32_t h_kv = 4u;
+    constexpr uint32_t head_dim = 64u;
+    constexpr uint32_t gqa_dim = h_kv * head_dim;
+    constexpr uint32_t leaf_tok = 32u;
+    constexpr uint32_t n_blocks = 4u;
+    constexpr uint32_t kv_size = 160u;
+
+    photon2::LlamaHookConfig hcfg{};
+    hcfg.cache_cfg = photon2::default_cache_config();
+    hcfg.cache_cfg.min_prefix_tokens = 32u;
+    hcfg.cache_cfg.trailing_window = 0u;
+    hcfg.cache_cfg.leaf_block_tokens = leaf_tok;
+    hcfg.cache_cfg.super_block_tokens = 128u;
+    hcfg.cache_cfg.k8v4_group_size = 32u;
+    hcfg.cache_cfg.ssd_cache_dir = ssd_dir.c_str();
+    hcfg.shape = {n_layers, h_kv, head_dim, 10000.0f};
+    hcfg.kv_dtype = photon2::GgmlKvDtype::F16;
+    hcfg.k_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.v_layout = photon2::KvTensorLayout::LlamaTransposedV; /* Non-FA transposed V layout */
+    hcfg.retrieval.top_k = 1u;
+    hcfg.retrieval.pin_sink_block = true;
+    hcfg.retrieval.expand_right_neighbor = false;
+
+    photon2::LlamaPhoton2Hook hook(hcfg);
+    CHECK_TRUE(hook.is_ready(), "hook should initialize cleanly");
+
+    /* Allocate padded 3D GGML tensors (2 streams, 64B row pad, 256B plane pad, 0xA5 canaries) */
+    std::vector<PaddedGgmlBuffer> src_k;
+    std::vector<PaddedGgmlBuffer> src_v;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        src_k.emplace_back(photon2::GgmlKvDtype::F16, gqa_dim, kv_size, 2, 64u, 256u);
+        src_v.emplace_back(photon2::GgmlKvDtype::F16, kv_size, gqa_dim, 2, 64u, 256u);
+    }
+
+    const size_t blk_elems = static_cast<size_t>(h_kv) * leaf_tok * head_dim;
+    std::vector<std::vector<float>> orig_k_b2(n_layers), orig_v_b2(n_layers);
+
+    /* Populate stream 1 of the strided GGML K/V buffers and capture all 4 leaf blocks */
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto k = make_synthetic(blk_elems, 101u + b * 23u + l * 7u, 1.4f);
+            auto v = make_synthetic(blk_elems, 202u + b * 29u + l * 11u, 1.1f);
+            CHECK_TRUE(photon2::ggml_write_kv_slots(src_k[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, /*stream=*/1u, hcfg.k_layout,
+                                                    k.data()) == P2_OK,
+                       "write synthetic strided K failed");
+            CHECK_TRUE(photon2::ggml_write_kv_slots(src_v[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, /*stream=*/1u, hcfg.v_layout,
+                                                    v.data()) == P2_OK,
+                       "write synthetic strided transposed V failed");
+            if (b == 2u) {
+                /* Extract FP16-rounded ground truth directly from strided buffers */
+                CHECK_TRUE(photon2::ggml_extract_kv_block(src_k[l].view, h_kv, head_dim,
+                                                          b * leaf_tok, leaf_tok, 1u,
+                                                          hcfg.k_layout, &orig_k_b2[l]) == P2_OK,
+                           "extract K ground truth failed");
+                CHECK_TRUE(photon2::ggml_extract_kv_block(src_v[l].view, h_kv, head_dim,
+                                                          b * leaf_tok, leaf_tok, 1u,
+                                                          hcfg.v_layout, &orig_v_b2[l]) == P2_OK,
+                           "extract V ground truth failed");
+            }
+            CHECK_TRUE(hook.capture_kv_cache_block(l, b, src_k[l].view, src_v[l].view,
+                                                   b * leaf_tok, leaf_tok, /*stream=*/1u) == P2_OK,
+                       "capture_kv_cache_block failed");
+        }
+    }
+
+    std::vector<int32_t> tokens(n_blocks * leaf_tok);
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = 5000 + static_cast<int32_t>(i);
+    const std::vector<std::string> texts = {
+        "System sink instruction block zero.",
+        "Unrelated boilerplate chapter one.",
+        "Satellite Orbit-9914 calibration constant is 88421-KAPPA.",
+        "Closing appendix remarks.",
+    };
+    const photon2::Hash128 ns = photon2::make_namespace_hash("llama-strided-test", "f16");
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), static_cast<uint32_t>(tokens.size()),
+                                            &texts) == P2_OK,
+               "commit_evaluated_prefix failed");
+
+    /* Allocate fresh strided destination KV tensors (with 0xA5 canaries) and restore into stream 0 */
+    std::vector<PaddedGgmlBuffer> dst_k, dst_v;
+    std::vector<photon2::GgmlTensorView> dst_k_views, dst_v_views;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        dst_k.emplace_back(photon2::GgmlKvDtype::F16, gqa_dim, kv_size, 2, 64u, 256u);
+        dst_v.emplace_back(photon2::GgmlKvDtype::F16, kv_size, gqa_dim, 2, 64u, 256u);
+        dst_k_views.push_back(dst_k.back().view);
+        dst_v_views.push_back(dst_v.back().view);
+    }
+
+    photon2::SlotRestoreResult res{};
+    CHECK_TRUE(hook.restore_prefix_for_slot(
+                   /*seq_id=*/7, ns, tokens.data(), static_cast<uint32_t>(tokens.size()),
+                   "What is the Satellite Orbit-9914 calibration constant?", nullptr, 0u,
+                   dst_k_views, dst_v_views, /*dst_cell_offset=*/8u, /*stream_idx=*/0u, &res) ==
+                   P2_OK,
+               "restore_prefix_for_slot failed");
+    CHECK_TRUE(res.hit, "expected radix hit");
+    CHECK_TRUE(!res.evidence_hits.empty() && res.evidence_hits[0].block_index == 2u,
+               "Byte-Engram should select needle block 2 as top-1");
+    /* Full promoted blocks = {0 (sink), 2 (needle)} -> 1 residual bg slot + 64 raw tokens */
+    CHECK_TRUE(res.full_promoted_blocks.size() == 2u && res.full_promoted_blocks[0] == 0u &&
+                   res.full_promoted_blocks[1] == 2u,
+               "expected sink block 0 + needle block 2");
+
+    double min_k_cos = 1.0, min_v_cos = 1.0;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        CHECK_TRUE(src_k[l].verify_canary_intact() && src_v[l].verify_canary_intact(),
+                   "source tensor padding canary was clobbered");
+        CHECK_TRUE(dst_k[l].verify_canary_intact() && dst_v[l].verify_canary_intact(),
+                   "destination tensor padding canary was clobbered");
+
+        /* Block 2 raw tokens live at offset: dst_cell_offset(8) + n_bg(1) + block0(32) = 41 */
+        const uint32_t blk2_cell = 8u + res.restored_ctx.layers[l].n_background_slots + leaf_tok;
+        std::vector<float> restored_k, restored_v;
+        CHECK_TRUE(photon2::ggml_extract_kv_block(dst_k[l].view, h_kv, head_dim, blk2_cell,
+                                                  leaf_tok, 0u, hcfg.k_layout, &restored_k) == P2_OK,
+                   "extract restored K from strided dst failed");
+        CHECK_TRUE(photon2::ggml_extract_kv_block(dst_v[l].view, h_kv, head_dim, blk2_cell,
+                                                  leaf_tok, 0u, hcfg.v_layout, &restored_v) == P2_OK,
+                   "extract restored transposed V from strided dst failed");
+
+        const double k_cos = cosine_similarity(orig_k_b2[l], restored_k);
+        const double v_cos = cosine_similarity(orig_v_b2[l], restored_v);
+        min_k_cos = std::min(min_k_cos, k_cos);
+        min_v_cos = std::min(min_v_cos, v_cos);
+        CHECK_TRUE(k_cos > 0.9999, "strided GGML F16 K parity must exceed 0.9999");
+        CHECK_TRUE(v_cos > 0.995, "strided GGML transposed-V F16 parity must exceed 0.995");
+    }
+
+    std::cout << std::fixed << std::setprecision(6)
+              << "[PASS] Test 1: Strided GGML F16 row-major K & transposed V capture/writeback "
+              << "(K_cos=" << min_k_cos << " > 0.9999, V_cos=" << min_v_cos
+              << " > 0.995, 0xA5 padding canaries intact)\n";
+    return true;
+}
+
+/* ---------- Test 2: Zero-Python Byte-Engram, 2-Hop Bridge, Sink & Right-Neighbor ---------- */
+
+bool test_zero_python_byte_engram_scorer() {
+    photon2::ByteEngramScorer scorer;
+
+    const std::vector<std::string> docs = {
+        "System prompt control plane and tool schemas pinned at block zero.",
+        "Quarterly finance overview discussing general revenue trends.",
+        "Hardware inventory table listing standard servers and racks.",
+        "Office logistics notes about building access badges.",
+        "Network maintenance window scheduled for Sunday morning.",
+        "Helios Reactor cooling loop depends directly on CryoValve-7 assembly.",
+        "Cafeteria menu rotation and supplier notes.",
+        "Standard software release checklist for minor bug fixes.",
+        "Archive log entry with routine heartbeat timestamps.",
+        "Project Aurora telemetry audit confirmed vault key ZETA-94812 continues on",
+        "final confirmation checksum 77419-OMEGA stored in sector delta.",
+        "General employee handbook holiday schedule.",
+        "CryoValve-7 safety spec enforces pressure threshold 418 bar strictly.",
+        "Routine backup verification completed without warnings.",
+        "Parking permit renewal instructions for Q4.",
+        "Trailing summary footer with boilerplate notes.",
+    };
+
+    for (uint32_t b = 0; b < docs.size(); ++b) {
+        scorer.index_block_text(b, docs[b]);
+        /* Also index distinct rare token IDs in block 13 to test token-only scoring */
+        std::vector<int32_t> blk_toks(32, 100 + static_cast<int32_t>(b));
+        if (b == 13u) {
+            blk_toks[5] = 991234;
+            blk_toks[6] = 991235;
+        }
+        scorer.index_block_tokens(b, blk_toks.data(), static_cast<uint32_t>(blk_toks.size()));
+    }
+
+    /* Case A: Boundary-spanning needle across blocks 9 -> 10 */
+    photon2::EvidenceSelectionOptions opts{};
+    opts.top_k = 2u;
+    opts.pin_sink_block = true;
+    opts.expand_right_neighbor = true;
+
+    std::vector<uint32_t> full_blocks, light_blocks;
+    std::vector<photon2::EngramHit> hits;
+    scorer.select_evidence_blocks(
+        "What is the Project Aurora vault key ZETA-94812?",
+        nullptr, 0u, static_cast<uint32_t>(docs.size()), opts,
+        &full_blocks, &light_blocks, &hits);
+
+    CHECK_TRUE(!hits.empty() && hits[0].block_index == 9u,
+               "needle block 9 must be ranked #1");
+    const std::set<uint32_t> full_set(full_blocks.begin(), full_blocks.end());
+    CHECK_TRUE(full_set.count(0u) == 1u, "Block 0 sink must be pinned");
+    CHECK_TRUE(full_set.count(9u) == 1u, "Needle block 9 must be selected");
+    CHECK_TRUE(full_set.count(10u) == 1u, "Right-neighbor continuation block 10 must be guarded");
+    CHECK_TRUE(light_blocks.size() == 2u && light_blocks[0] == 0u && light_blocks[1] == 9u,
+               "Light tier must contain strictly {0 (sink), 9 (top-1)}");
+
+    /* Case B: 2-Hop Bridge query (Helios Reactor -> CryoValve-7 -> Block 12 pressure threshold) */
+    std::vector<uint32_t> hop_full;
+    std::vector<photon2::EngramHit> hop_hits;
+    opts.top_k = 3u;
+    scorer.select_evidence_blocks(
+        "What is the Helios Reactor pressure threshold?",
+        nullptr, 0u, static_cast<uint32_t>(docs.size()), opts,
+        &hop_full, nullptr, &hop_hits);
+    const std::set<uint32_t> hop_set(hop_full.begin(), hop_full.end());
+    CHECK_TRUE(hop_set.count(5u) == 1u && hop_set.count(12u) == 1u,
+               "2-hop bridge must retrieve both seed block 5 and bridged block 12");
+
+    /* Case C: Pure token-ID retrieval (zero UTF-8 text!) */
+    const int32_t rare_query_toks[2] = {991234, 991235};
+    std::vector<photon2::EngramHit> tok_hits;
+    scorer.select_evidence_blocks("", rare_query_toks, 2u, static_cast<uint32_t>(docs.size()),
+                                  opts, nullptr, nullptr, &tok_hits);
+    CHECK_TRUE(!tok_hits.empty() && tok_hits[0].block_index == 13u,
+               "Token-ID-only Byte-Engram scorer must retrieve block 13");
+
+    std::cout << "[PASS] Test 2: Zero-Python C++17 Byte-Engram (needle=#9, right-neighbor=#10, "
+              << "sink=#0, 2-hop #5->#12, token-ID=#13)\n";
+    return true;
+}
+
+/* ---------- Test 3: kq_mask log(m) Injection + Layer-Selective Retrieval Tiering ---------- */
+
+bool test_layer_selective_tiering_and_kq_mask() {
+    TempDirGuard tmp("tiered_mask");
+    const std::string ssd_dir = tmp.path.string();
+
+    constexpr uint32_t n_layers = 8u;
+    constexpr uint32_t h_kv = 4u;
+    constexpr uint32_t head_dim = 64u;
+    constexpr uint32_t gqa_dim = h_kv * head_dim;
+    constexpr uint32_t leaf_tok = 32u;
+    constexpr uint32_t n_blocks = 16u; /* 512 tokens = 4 superblocks of 128 tokens */
+    constexpr uint32_t n_tokens = n_blocks * leaf_tok;
+    constexpr uint32_t kv_size = 640u;
+
+    photon2::LlamaHookConfig hcfg{};
+    hcfg.cache_cfg = photon2::default_cache_config();
+    hcfg.cache_cfg.min_prefix_tokens = 64u;
+    hcfg.cache_cfg.trailing_window = 0u;
+    hcfg.cache_cfg.leaf_block_tokens = leaf_tok;
+    hcfg.cache_cfg.super_block_tokens = 128u;
+    hcfg.cache_cfg.k8v4_group_size = 32u;
+    hcfg.cache_cfg.ssd_cache_dir = ssd_dir.c_str();
+    hcfg.shape = {n_layers, h_kv, head_dim, 10000.0f};
+    hcfg.kv_dtype = photon2::GgmlKvDtype::F32;
+    hcfg.k_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.v_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.retrieval.top_k = 3u;
+    hcfg.retrieval.pin_sink_block = true;
+    hcfg.retrieval.expand_right_neighbor = true;
+    /* Layer-Selective Retrieval Tiering: only layers 4 & 5 are critical retrieval layers */
+    hcfg.critical_layers = {4u, 5u};
+
+    photon2::LlamaPhoton2Hook hook(hcfg);
+    CHECK_TRUE(hook.is_ready(), "tiered hook should initialize cleanly");
+    CHECK_TRUE(hook.is_critical_layer(4u) && hook.is_critical_layer(5u),
+               "layers 4 & 5 must be critical");
+    CHECK_TRUE(!hook.is_critical_layer(0u) && !hook.is_critical_layer(7u),
+               "layers 0 & 7 must be non-critical");
+
+    /* Capture 16 blocks across all 8 layers from strided F32 GGML buffers */
+    std::vector<PaddedGgmlBuffer> k_bufs, v_bufs;
+    std::vector<photon2::GgmlTensorView> k_views, v_views;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        k_bufs.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 32u, 0u);
+        v_bufs.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 32u, 0u);
+        k_views.push_back(k_bufs.back().view);
+        v_views.push_back(v_bufs.back().view);
+    }
+
+    const size_t blk_elems = static_cast<size_t>(h_kv) * leaf_tok * head_dim;
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto k = make_synthetic(blk_elems, 3000u + b * 37u + l * 13u, 1.0f);
+            auto v = make_synthetic(blk_elems, 4000u + b * 41u + l * 17u, 1.0f);
+            CHECK_TRUE(photon2::ggml_write_kv_slots(k_bufs[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.k_layout, k.data()) == P2_OK,
+                       "write K failed");
+            CHECK_TRUE(photon2::ggml_write_kv_slots(v_bufs[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.v_layout, v.data()) == P2_OK,
+                       "write V failed");
+            CHECK_TRUE(hook.capture_kv_cache_block(l, b, k_bufs[l].view, v_bufs[l].view,
+                                                   b * leaf_tok, leaf_tok, 0u) == P2_OK,
+                       "capture block failed");
+        }
+    }
+
+    std::vector<int32_t> tokens(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) tokens[i] = 20000 + static_cast<int32_t>(i);
+    std::vector<std::string> block_texts(n_blocks, "Routine telemetry log entry without alerts.");
+    block_texts[0] = "System control plane sink block.";
+    block_texts[5] = "Helios Reactor uses CryoValve-7 thermal regulator.";
+    block_texts[9] = "Project Aurora vault key ZETA-94812 continues in next block.";
+    block_texts[10] = "Vault confirmation checksum 77419-OMEGA verified.";
+    block_texts[12] = "CryoValve-7 pressure limit calibrated to 418 bar.";
+
+    const photon2::Hash128 ns = photon2::make_namespace_hash("tiered-8layer", "v1");
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_tokens, &block_texts) == P2_OK,
+               "commit_evaluated_prefix failed");
+
+    const uint64_t reads_before = hook.cache_stats().ssd_reads;
+    photon2::SlotRestoreResult res{};
+    CHECK_TRUE(hook.restore_prefix_for_slot(
+                   /*seq_id=*/1, ns, tokens.data(), n_tokens,
+                   "What are the Project Aurora vault key ZETA-94812 and CryoValve-7 specs?",
+                   nullptr, 0u, k_views, v_views, /*dst_cell_offset=*/0u, /*stream_idx=*/0u,
+                   &res) == P2_OK,
+               "tiered restore_prefix_for_slot failed");
+    CHECK_TRUE(res.hit, "expected hit");
+
+    /* Single-pass NVMe check: each unique block in full_promoted_blocks read ONCE, not 8x! */
+    const uint64_t reads_delta = hook.cache_stats().ssd_reads - reads_before;
+    CHECK_TRUE(reads_delta == res.full_promoted_blocks.size(),
+               "single-pass NVMe must read each unique promoted block exactly once");
+
+    /* Exact mass conservation across EVERY layer + strict KV reduction on non-critical layers */
+    const uint32_t crit_slots = res.per_layer_kv_slots[4];
+    const uint32_t noncrit_slots = res.per_layer_kv_slots[0];
+    CHECK_TRUE(noncrit_slots < crit_slots,
+               "non-critical layers must restore strictly fewer KV slots than critical layers");
+    CHECK_TRUE(res.kv_slot_reduction_ratio > 0.35,
+               "Layer-Selective Tiering must achieve >35% KV slot reduction across 8 layers");
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        CHECK_TRUE(std::fabs(res.per_layer_conserved_mass[l] - static_cast<double>(n_tokens)) <
+                       1e-4,
+                   "every layer must conserve exact token mass (512.0)");
+        const uint32_t expected_slots = hook.is_critical_layer(l) ? crit_slots : noncrit_slots;
+        CHECK_TRUE(res.per_layer_kv_slots[l] == expected_slots,
+                   "layer KV slot count must match critical/non-critical tier");
+    }
+
+    /* Verify `kq_mask` additive `log(m)` injection on BOTH F32 and F16 strided mask tensors */
+    constexpr uint32_t n_queries = 4u;
+    constexpr uint32_t mask_cols = 320u;
+    for (photon2::GgmlKvDtype mdtype : {photon2::GgmlKvDtype::F32, photon2::GgmlKvDtype::F16}) {
+        PaddedGgmlBuffer mask_buf(mdtype, mask_cols, n_queries, 1, 32u, 0u);
+        auto *mbase = mask_buf.raw.data();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+
+        /* Initialize causal mask: cells [0..crit_slots-1] visible (0.0f), rest -INFINITY */
+        for (uint32_t q = 0; q < n_queries; ++q) {
+            for (uint32_t c = 0; c < mask_cols; ++c) {
+                const float val = (c < crit_slots) ? 0.0f : neg_inf;
+                uint8_t *p = mbase + q * mask_buf.view.nb[1] + c * mask_buf.view.nb[0];
+                if (mdtype == photon2::GgmlKvDtype::F16) {
+                    const uint16_t h = photon2::fp32_to_fp16(val);
+                    std::memcpy(p, &h, 2u);
+                } else {
+                    std::memcpy(p, &val, 4u);
+                }
+            }
+        }
+
+        CHECK_TRUE(hook.inject_kq_mask_bias(/*seq_id=*/1, /*layer_idx=*/4u, mask_buf.view,
+                                            n_queries) == P2_OK,
+                   "inject_kq_mask_bias failed");
+        CHECK_TRUE(mask_buf.verify_canary_intact(), "kq_mask padding canary clobbered");
+
+        const auto &layer4 = res.restored_ctx.layers[4];
+        const float tol = (mdtype == photon2::GgmlKvDtype::F16) ? 1e-2f : 1e-5f;
+        for (uint32_t q = 0; q < n_queries; ++q) {
+            for (uint32_t c = 0; c < mask_cols; ++c) {
+                const uint8_t *p = mbase + q * mask_buf.view.nb[1] + c * mask_buf.view.nb[0];
+                float got = 0.0f;
+                if (mdtype == photon2::GgmlKvDtype::F16) {
+                    uint16_t h = 0u;
+                    std::memcpy(&h, p, 2u);
+                    got = photon2::fp16_to_fp32(h);
+                } else {
+                    std::memcpy(&got, p, 4u);
+                }
+
+                if (c < layer4.n_background_slots) {
+                    const float expected = std::log(layer4.background_slots[c].mass);
+                    CHECK_TRUE(std::fabs(got - expected) < tol,
+                               "background slot in kq_mask must carry exact log(mass)");
+                } else if (c < crit_slots) {
+                    CHECK_TRUE(std::fabs(got) < 1e-6f,
+                               "promoted raw slot in kq_mask must stay 0.0f");
+                } else {
+                    CHECK_TRUE(std::isinf(got) && got < 0.0f,
+                               "masked future cell in kq_mask must remain -INFINITY");
+                }
+            }
+        }
+    }
+
+    hook.release_slot(1);
+    CHECK_TRUE(hook.active_slot_kv_count(1, 4u) == 0u, "release_slot must clear active bias");
+
+    std::cout << std::fixed << std::setprecision(1)
+              << "[PASS] Test 3: Layer-Selective Tiering & kq_mask log(m) bias "
+              << "(crit=" << crit_slots << " slots, non-crit=" << noncrit_slots
+              << " slots, reduction=" << (res.kv_slot_reduction_ratio * 100.0)
+              << "%, mass=512.0/512.0 on all 8 layers, single-pass ssd_reads=" << reads_delta
+              << ")\n";
+    return true;
+}
+
+/* ---------- Test 4: Concurrent Multi-Slot (4 Threads x 4 Streams) Thread Safety ---------- */
+
+bool test_concurrent_multislot_hook_safety() {
+    TempDirGuard tmp("mt_llama_hook");
+    const std::string ssd_dir = tmp.path.string();
+
+    constexpr uint32_t n_layers = 4u;
+    constexpr uint32_t h_kv = 4u;
+    constexpr uint32_t head_dim = 64u;
+    constexpr uint32_t gqa_dim = h_kv * head_dim;
+    constexpr uint32_t leaf_tok = 32u;
+    constexpr uint32_t n_blocks = 12u; /* 384 tokens = 3 superblocks of 128 tokens */
+    constexpr uint32_t n_tokens = n_blocks * leaf_tok;
+    constexpr uint32_t kv_size = 448u;
+    constexpr uint32_t kThreads = 4u;
+    constexpr uint32_t kIters = 25u;
+
+    photon2::LlamaHookConfig hcfg{};
+    hcfg.cache_cfg = photon2::default_cache_config();
+    hcfg.cache_cfg.min_prefix_tokens = 64u;
+    hcfg.cache_cfg.trailing_window = 0u;
+    hcfg.cache_cfg.leaf_block_tokens = leaf_tok;
+    hcfg.cache_cfg.super_block_tokens = 128u;
+    hcfg.cache_cfg.k8v4_group_size = 32u;
+    hcfg.cache_cfg.ssd_cache_dir = ssd_dir.c_str();
+    hcfg.shape = {n_layers, h_kv, head_dim, 10000.0f};
+    hcfg.kv_dtype = photon2::GgmlKvDtype::F16;
+    hcfg.k_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.v_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.retrieval.top_k = 1u;
+    hcfg.retrieval.pin_sink_block = true;
+    hcfg.retrieval.expand_right_neighbor = true;
+    hcfg.critical_layers = {2u, 3u};
+
+    photon2::LlamaPhoton2Hook hook(hcfg);
+    CHECK_TRUE(hook.is_ready(), "MT hook should open cleanly");
+
+    /* Shared 4-stream strided GGML KV pool (1 stream per concurrent thread/seq_id) */
+    std::vector<PaddedGgmlBuffer> shared_k, shared_v;
+    std::vector<photon2::GgmlTensorView> k_views, v_views;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        shared_k.emplace_back(photon2::GgmlKvDtype::F16, gqa_dim, kv_size, kThreads, 32u, 128u);
+        shared_v.emplace_back(photon2::GgmlKvDtype::F16, gqa_dim, kv_size, kThreads, 32u, 128u);
+        k_views.push_back(shared_k.back().view);
+        v_views.push_back(shared_v.back().view);
+    }
+
+    const size_t blk_elems = static_cast<size_t>(h_kv) * leaf_tok * head_dim;
+    std::vector<std::vector<float>> orig_k_l2(n_blocks);
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto k = make_synthetic(blk_elems, 8000u + b * 53u + l * 19u, 1.0f);
+            auto v = make_synthetic(blk_elems, 9000u + b * 59u + l * 23u, 1.0f);
+            CHECK_TRUE(photon2::ggml_write_kv_slots(shared_k[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.k_layout, k.data()) == P2_OK,
+                       "seed K failed");
+            CHECK_TRUE(photon2::ggml_write_kv_slots(shared_v[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.v_layout, v.data()) == P2_OK,
+                       "seed V failed");
+            if (l == 2u) {
+                CHECK_TRUE(photon2::ggml_extract_kv_block(shared_k[l].view, h_kv, head_dim,
+                                                          b * leaf_tok, leaf_tok, 0u, hcfg.k_layout,
+                                                          &orig_k_l2[b]) == P2_OK,
+                           "extract seed K failed");
+            }
+            CHECK_TRUE(hook.capture_kv_cache_block(l, b, shared_k[l].view, shared_v[l].view,
+                                                   b * leaf_tok, leaf_tok, 0u) == P2_OK,
+                       "capture block failed");
+        }
+    }
+
+    std::vector<int32_t> tokens(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) tokens[i] = 30000 + static_cast<int32_t>(i);
+    std::vector<std::string> texts(n_blocks, "Common background filler text.");
+    texts[0] = "System prompt sink block.";
+    texts[2] = "Alpha beacon code QUARTZ-1002 registered.";
+    texts[4] = "Beta beacon code COBALT-2004 registered.";
+    texts[6] = "Gamma beacon code TOPAZ-3006 registered.";
+    texts[8] = "Delta beacon code OBSIDIAN-4008 registered.";
+
+    const photon2::Hash128 ns = photon2::make_namespace_hash("mt-llama-server", "parallel4");
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_tokens, &texts) == P2_OK,
+               "commit shared prefix failed");
+
+    const std::string queries[kThreads] = {
+        "Locate Alpha beacon QUARTZ-1002",
+        "Locate Beta beacon COBALT-2004",
+        "Locate Gamma beacon TOPAZ-3006",
+        "Locate Delta beacon OBSIDIAN-4008",
+    };
+    const uint32_t expected_needle[kThreads] = {2u, 4u, 6u, 8u};
+
+    std::atomic<uint32_t> errors{0u};
+    std::atomic<uint32_t> completed{0u};
+
+    auto worker = [&](uint32_t tid) {
+        const int32_t seq_id = static_cast<int32_t>(100u + tid);
+        for (uint32_t iter = 0; iter < kIters; ++iter) {
+            photon2::SlotRestoreResult res{};
+            if (hook.restore_prefix_for_slot(
+                    seq_id, ns, tokens.data(), n_tokens, queries[tid], nullptr, 0u,
+                    k_views, v_views, /*dst_cell_offset=*/0u, /*stream_idx=*/tid, &res) != P2_OK ||
+                !res.hit) {
+                errors.fetch_add(1u);
+                return;
+            }
+            if (res.evidence_hits.empty() ||
+                res.evidence_hits[0].block_index != expected_needle[tid]) {
+                errors.fetch_add(1u);
+                return;
+            }
+
+            /* Verify exact mass conservation & critical-layer needle parity in stream `tid` */
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                if (std::fabs(res.per_layer_conserved_mass[l] - static_cast<double>(n_tokens)) >
+                    1e-4) {
+                    errors.fetch_add(1u);
+                    return;
+                }
+            }
+
+            const auto &l2 = res.restored_ctx.layers[2];
+            uint32_t needle_pos = 0u;
+            bool found_needle = false;
+            for (size_t idx = 0; idx < l2.promoted_block_indices.size(); ++idx) {
+                if (l2.promoted_block_indices[idx] == expected_needle[tid]) {
+                    needle_pos = l2.n_background_slots + static_cast<uint32_t>(idx) * leaf_tok;
+                    found_needle = true;
+                    break;
+                }
+            }
+            if (!found_needle) {
+                errors.fetch_add(1u);
+                return;
+            }
+
+            std::vector<float> restored_k;
+            if (photon2::ggml_extract_kv_block(k_views[2], h_kv, head_dim, needle_pos, leaf_tok,
+                                               tid, hcfg.k_layout, &restored_k) != P2_OK ||
+                cosine_similarity(orig_k_l2[expected_needle[tid]], restored_k) <= 0.9999) {
+                errors.fetch_add(1u);
+                return;
+            }
+
+            /* Exercise thread-local kq_mask injection & slot release */
+            PaddedGgmlBuffer local_mask(photon2::GgmlKvDtype::F32, 256, 2, 1, 16u, 0u);
+            for (uint32_t q = 0; q < 2u; ++q) {
+                for (uint32_t c = 0; c < 256u; ++c) {
+                    const float z = 0.0f;
+                    std::memcpy(local_mask.raw.data() + q * local_mask.view.nb[1] + c * 4u, &z, 4u);
+                }
+            }
+            if (hook.inject_kq_mask_bias(seq_id, 2u, local_mask.view, 2u) != P2_OK ||
+                !local_mask.verify_canary_intact()) {
+                errors.fetch_add(1u);
+                return;
+            }
+            hook.release_slot(seq_id);
+            completed.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+
+    CHECK_TRUE(errors.load() == 0u, "concurrent multi-slot threads encountered errors");
+    CHECK_TRUE(completed.load() == kThreads * kIters, "all 100 multi-slot cycles must succeed");
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        CHECK_TRUE(shared_k[l].verify_canary_intact() && shared_v[l].verify_canary_intact(),
+                   "shared 4-stream KV canary was clobbered under concurrency");
+    }
+    CHECK_TRUE(hook.cache_stats().active_scratchpads == 0u,
+               "all scratchpads must be released cleanly");
+
+    std::cout << "[PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety "
+              << "(" << completed.load() << " isolated cycles, active_scratchpads=0, canaries intact)\n";
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    std::cout << "=== IPC-PHOTON v1 Upstream llama.cpp / GGML Hook Integration Tests ===\n";
+    bool ok = true;
+    if (!test_strided_ggml_capture_and_writeback()) ok = false;
+    if (!test_zero_python_byte_engram_scorer()) ok = false;
+    if (!test_layer_selective_tiering_and_kq_mask()) ok = false;
+    if (!test_concurrent_multislot_hook_safety()) ok = false;
+
+    if (!ok || g_failures > 0) {
+        std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
+        return 1;
+    }
+    std::cout << "ALL 4 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
+    return 0;
+}

@@ -121,12 +121,21 @@ class QueryScratchpad:
     released: bool = False
     non_critical_background: tuple[SemigroupSummary, ...] = ()
     non_critical_block_indices: tuple[int, ...] = ()
+    semantic_promoted_indices: tuple[int, ...] = ()
+    _chain_nodes: tuple[RadixPrefixNode, ...] = ()
+    _promoted_leaves: dict[int, SemigroupSummary] = field(default_factory=dict)
+    _non_critical_leaves: dict[int, SemigroupSummary] = field(default_factory=dict)
+    _has_non_critical_tier: bool = False
 
     @property
     def promoted_block_indices(self) -> tuple[int, ...]:
         """Promoted raw block indices ordered by descending retrieval relevance."""
         ordered = [h.block_index for h in self.retrieval_hits if h.block_index in self.promoted_raw_kv]
         seen = set(ordered)
+        for idx in self.semantic_promoted_indices:
+            if idx in self.promoted_raw_kv and idx not in seen:
+                ordered.append(idx)
+                seen.add(idx)
         for idx in sorted(self.promoted_raw_kv.keys()):
             if idx not in seen:
                 ordered.append(idx)
@@ -135,6 +144,9 @@ class QueryScratchpad:
     def release(self) -> None:
         """Drop ephemeral query-specific raw blocks; shared prefix stays untouched."""
         self.promoted_raw_kv.clear()
+        self._promoted_leaves.clear()
+        self._non_critical_leaves.clear()
+        self._chain_nodes = ()
         self.released = True
 
 
@@ -814,6 +826,7 @@ class ImplicitRadixCache:
         now: float | None = None,
         build_non_critical_tier: bool = False,
         non_critical_top_k: int = 0,
+        force_pin_sink: bool = False,
     ) -> QueryScratchpad:
         """Fork an isolated Copy-on-Write QueryScratchpad over a read-only cached prefix.
 
@@ -875,9 +888,9 @@ class ImplicitRadixCache:
                     _promote_node(nxt)
 
         # Pin initial attention-sink / control-plane prefix blocks whenever evidence promotion
-        # is active (`top_k_evidence > 0`), preventing sink key distortion in real pretrained LLMs.
+        # (lexical or semantic) is active, preventing sink key distortion in real pretrained LLMs.
         sink_indices: list[int] = []
-        if top_k_evidence > 0 and self.pin_sink_blocks > 0:
+        if (top_k_evidence > 0 or force_pin_sink) and self.pin_sink_blocks > 0:
             for sink_node in chain[: self.pin_sink_blocks]:
                 _promote_node(sink_node)
                 if sink_node.block_index in promoted_raw:
@@ -887,9 +900,9 @@ class ImplicitRadixCache:
 
         non_crit_bg: tuple[SemigroupSummary, ...] = ()
         non_crit_indices: tuple[int, ...] = ()
+        nc_leaves: dict[int, SemigroupSummary] = {}
         if build_non_critical_tier:
             nc_ordered: list[int] = []
-            nc_leaves: dict[int, SemigroupSummary] = {}
             nc_k = max(0, int(non_critical_top_k))
             for hit in hits[:nc_k]:
                 if hit.block_index in promoted_leaves and hit.block_index not in nc_leaves:
@@ -918,4 +931,143 @@ class ImplicitRadixCache:
             retrieval_hits=tuple(hits),
             non_critical_background=non_crit_bg,
             non_critical_block_indices=non_crit_indices,
+            _chain_nodes=tuple(chain),
+            _promoted_leaves=promoted_leaves,
+            _non_critical_leaves=nc_leaves,
+            _has_non_critical_tier=bool(build_non_critical_tier),
         )
+
+    def get_layer_tier0_keys(
+        self,
+        scratchpad: QueryScratchpad,
+        *,
+        layer_idx: int,
+        n_kv_heads: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return Tier 0 VRAM leaf keys `(H_kv, M_slots, D)`, `slot_block_ids`, and `eligible_mask`.
+
+        Reuses `RadixPrefixNode.compressed_leaf` / `leaf_centroids` already hot in VRAM with zero
+        extra memory. Sink & already-promoted blocks stay in the matrix so sink-only attention heads
+        can dump softmax mass onto Block 0, while `eligible_mask` marks only unpromoted non-sink
+        candidates for semantic promotion.
+        """
+        chain = scratchpad._chain_nodes
+        if not chain:
+            empty_k = np.zeros((n_kv_heads, 0, self.head_dim), dtype=np.float32)
+            return empty_k, np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.bool_)
+
+        h_start = layer_idx * n_kv_heads
+        h_end = h_start + n_kv_heads
+        k_slots: list[np.ndarray] = []
+        blk_ids: list[int] = []
+        eligible: list[bool] = []
+        promoted_set = scratchpad.promoted_raw_kv
+        sink_cutoff = self.pin_sink_blocks
+
+        for node in chain:
+            is_elig = (node.block_index >= sink_cutoff) and (node.block_index not in promoted_set)
+            if node.leaf_centroids:
+                for c in node.leaf_centroids:
+                    k_slots.append(c.k_summary[h_start:h_end])
+                    blk_ids.append(node.block_index)
+                    eligible.append(is_elig)
+            else:
+                k_slots.append(node.compressed_leaf.k_summary[h_start:h_end])
+                blk_ids.append(node.block_index)
+                eligible.append(is_elig)
+
+        k_mat = np.stack(k_slots, axis=1).astype(np.float32)  # (H_kv, M_slots, D)
+        return (
+            k_mat,
+            np.asarray(blk_ids, dtype=np.int64),
+            np.asarray(eligible, dtype=np.bool_),
+        )
+
+    def promote_semantic_blocks(
+        self,
+        scratchpad: QueryScratchpad,
+        block_indices: Sequence[int],
+        *,
+        now: float | None = None,
+        expand_right_neighbor: bool = True,
+        also_promote_sink: bool = True,
+    ) -> tuple[int, ...]:
+        """Promote semantically routed raw k8v4 blocks onto an ephemeral CoW scratchpad.
+
+        Never mutates shared `RadixPrefixNode`s. Rebuilds exact disjoint inclusion-exclusion
+        `compressed_background` (and `non_critical_background` when active) so promoted raw
+        blocks are never double-counted.
+        """
+        chain = scratchpad._chain_nodes
+        if not chain or scratchpad.released:
+            return ()
+        node_by_block = {n.block_index: n for n in chain}
+        newly_promoted: list[int] = []
+        newly_semantic: list[int] = []
+
+        def _try_promote(blk_idx: int, *, mark_semantic: bool) -> bool:
+            if blk_idx in scratchpad.promoted_raw_kv:
+                return False
+            node = node_by_block.get(blk_idx)
+            if node is None:
+                return False
+            restored = self._load_raw_kv_for_node(
+                node, target_position_offset=node.start_token, now=now
+            )
+            if restored is None:
+                return False
+            scratchpad.promoted_raw_kv[blk_idx] = restored
+            scratchpad._promoted_leaves[blk_idx] = node.compressed_leaf
+            newly_promoted.append(blk_idx)
+            if mark_semantic:
+                newly_semantic.append(blk_idx)
+            return True
+
+        ordered_req = [int(b) for b in block_indices]
+        for blk_idx in ordered_req:
+            _try_promote(blk_idx, mark_semantic=True)
+
+        if expand_right_neighbor and self.expand_right_neighbor and newly_semantic:
+            _try_promote(newly_semantic[0] + 1, mark_semantic=False)
+
+        # If lexical Byte-Engram had top_k_evidence=0 (or no sink pinned yet), pin Block 0 sink
+        # as soon as semantic routing promotes raw evidence blocks!
+        if also_promote_sink and self.pin_sink_blocks > 0 and newly_promoted:
+            for sink_node in chain[: self.pin_sink_blocks]:
+                _try_promote(sink_node.block_index, mark_semantic=False)
+
+        if not newly_promoted:
+            return ()
+
+        existing_sem = list(scratchpad.semantic_promoted_indices)
+        seen_sem = set(existing_sem)
+        for b in newly_semantic:
+            if b not in seen_sem:
+                existing_sem.append(b)
+                seen_sem.add(b)
+        scratchpad.semantic_promoted_indices = tuple(existing_sem)
+
+        # Rebuild exact disjoint inclusion-exclusion compressed background (reuses superblock cache!)
+        scratchpad.compressed_background = self._fold_background(chain, scratchpad._promoted_leaves)
+        if scratchpad._has_non_critical_tier:
+            # Also grant non-critical layers the top semantic anchor when they had no lexical hits
+            if not scratchpad.retrieval_hits and newly_semantic:
+                top_sem = newly_semantic[0]
+                if top_sem in scratchpad._promoted_leaves and top_sem not in scratchpad._non_critical_leaves:
+                    scratchpad._non_critical_leaves[top_sem] = scratchpad._promoted_leaves[top_sem]
+                    scratchpad.non_critical_block_indices = (
+                        *scratchpad.non_critical_block_indices,
+                        top_sem,
+                    )
+                for sink_node in chain[: self.pin_sink_blocks]:
+                    s_idx = sink_node.block_index
+                    if s_idx in scratchpad._promoted_leaves and s_idx not in scratchpad._non_critical_leaves:
+                        scratchpad._non_critical_leaves[s_idx] = scratchpad._promoted_leaves[s_idx]
+                        scratchpad.non_critical_block_indices = (
+                            *scratchpad.non_critical_block_indices,
+                            s_idx,
+                        )
+            scratchpad.non_critical_background = self._fold_background(
+                chain, scratchpad._non_critical_leaves
+            )
+        return tuple(newly_promoted)

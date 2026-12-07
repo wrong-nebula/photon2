@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from photon2.eval_harness import (
     evaluate_cloud_caching_arms,
     evaluate_local_torch_arms,
@@ -11,6 +13,7 @@ from photon2.native import native_available
 
 
 def test_eval_local_torch_fork_on_query_beats_compressed_only() -> None:
+    pytest.importorskip("torch")
     res = evaluate_local_torch_arms()
     arms = {a["arm"]: a for a in res["arms"]}
 

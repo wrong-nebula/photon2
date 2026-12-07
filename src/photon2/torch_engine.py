@@ -32,6 +32,13 @@ import torch.nn.functional as F
 
 from .k8v4 import apply_rope
 from .radix_cache import ImplicitRadixCache, QueryScratchpad, RadixMatchResult
+from .recurrent import (
+    Photon2RecurrentProxy,
+    RecurrentLayerState,
+    is_gated_deltanet_module,
+    pack_recurrent_milestone,
+    unpack_recurrent_milestone,
+)
 from .semigroup import SemigroupSummary, audit_zero_breaker
 from .types import (
     CacheTier,
@@ -384,6 +391,19 @@ class _ActiveExecutionContext:
     critical_layers: frozenset[int] | None = None
     promoted_blocks_transferred: int = 0
     promoted_blocks_possible: int = 0
+    cache: ImplicitRadixCache | None = None
+    semantic_top_k: int = 0
+    semantic_routing_layers: frozenset[int] = frozenset()
+    semantic_step_budget: int = 1
+    semantic_query_tokens: int = 16
+    recurrent_state_by_layer: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = field(
+        default_factory=dict
+    )
+    use_recurrent_state_cache: bool = False
+    recurrent_milestone_rel_ends: tuple[int, ...] = ()
+    captured_recurrent_milestones: dict[int, dict[int, RecurrentLayerState]] = field(
+        default_factory=dict
+    )
 
 
 def _hf_rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -397,10 +417,17 @@ def _apply_hf_position_embeddings(
     k: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply exact HF `(cos, sin)` position_embeddings to `(B, H, T, D)` tensors."""
+    """Apply exact HF `(cos, sin)` position_embeddings (supporting full & partial RoPE)."""
     cos, sin = position_embeddings
     cos = cos.unsqueeze(1).to(dtype=q.dtype, device=q.device)
     sin = sin.unsqueeze(1).to(dtype=q.dtype, device=q.device)
+    rot_dim = int(cos.shape[-1])
+    if rot_dim < q.shape[-1]:
+        q_r, q_pass = q[..., :rot_dim], q[..., rot_dim:]
+        k_r, k_pass = k[..., :rot_dim], k[..., rot_dim:]
+        q_rot = torch.cat(((q_r * cos) + (_hf_rotate_half(q_r) * sin), q_pass), dim=-1)
+        k_rot = torch.cat(((k_r * cos) + (_hf_rotate_half(k_r) * sin), k_pass), dim=-1)
+        return q_rot, k_rot
     q_rot = (q * cos) + (_hf_rotate_half(q) * sin)
     k_rot = (k * cos) + (_hf_rotate_half(k) * sin)
     return q_rot, k_rot
@@ -434,13 +461,17 @@ class Photon2AttentionProxy(nn.Module):
         self.use_rope: bool = bool(getattr(wrapped, "use_rope", True))
 
         # Infer exact head geometry from weight shapes + optional HF config
+        # Detects Qwen3.5 gated Q-projection (`q_out == 2 * o_in`) automatically without hardcoding.
         cfg = getattr(wrapped, "config", None)
         q_out = int(wrapped.q_proj.weight.shape[0])
         k_out = int(wrapped.k_proj.weight.shape[0])
+        o_in = int(wrapped.o_proj.weight.shape[1])
+        self.gated_q_proj: bool = (q_out == 2 * o_in)
+        eff_q_out = o_in if self.gated_q_proj else q_out
         explicit_hd = getattr(wrapped, "head_dim", None)
         if explicit_hd is not None:
             self.head_dim = int(explicit_hd)
-            self.n_heads = q_out // self.head_dim
+            self.n_heads = eff_q_out // self.head_dim
             self.n_kv_heads = k_out // self.head_dim
         else:
             self.n_heads = int(
@@ -454,7 +485,7 @@ class Photon2AttentionProxy(nn.Module):
                     ),
                 )
             )
-            self.head_dim = q_out // self.n_heads
+            self.head_dim = eff_q_out // self.n_heads
             self.n_kv_heads = k_out // self.head_dim
         self.d_model = int(wrapped.o_proj.weight.shape[0])
 
@@ -489,7 +520,15 @@ class Photon2AttentionProxy(nn.Module):
         device = hidden_states.device
 
         # Compute exact projections using 100% frozen base weights
-        q = self.wrapped.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim)
+        q_gate: torch.Tensor | None = None
+        if self.gated_q_proj:
+            q, q_gate = torch.chunk(
+                self.wrapped.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim * 2),
+                2,
+                dim=-1,
+            )
+        else:
+            q = self.wrapped.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim)
         k_pre = self.wrapped.k_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
         v = self.wrapped.v_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
 
@@ -599,6 +638,57 @@ class Photon2AttentionProxy(nn.Module):
         else:
             k_active_full, v_active_full = k_rot, v
 
+        # Optional In-Flight Hybrid Semantic Block Routing (zero extra VRAM, zero extra passes):
+        # Scores active query tail against Tier 0 VRAM `k_summary` / `leaf_centroids` with
+        # head-specialized softmax (Block 0 absorbs sink heads!) and promotes newly discovered
+        # paraphrased / semantic blocks from Tier 2 `k8v4` on the fly with exact inclusion-exclusion.
+        if (
+            ctx.scratchpad is not None
+            and ctx.cache is not None
+            and ctx.semantic_top_k > 0
+            and seq_len > 1
+            and self.layer_idx in ctx.semantic_routing_layers
+            and len(ctx.scratchpad.semantic_promoted_indices) < ctx.semantic_top_k
+        ):
+            k_tier0_np, blk_ids_np, elig_mask_np = ctx.cache.get_layer_tier0_keys(
+                ctx.scratchpad, layer_idx=self.layer_idx, n_kv_heads=self.n_kv_heads
+            )
+            if k_tier0_np.shape[1] > 0 and bool(np.any(elig_mask_np)):
+                q_tail_n = min(seq_len, max(1, ctx.semantic_query_tokens))
+                q_tail = q_rot[:, :, -q_tail_n:, :].float()  # (1, H_q, Q_t, D)
+                k_tier0 = torch.from_numpy(k_tier0_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+                gqa_rep = self.n_heads // self.n_kv_heads
+                if gqa_rep > 1:
+                    k_tier0 = k_tier0.repeat_interleave(gqa_rep, dim=1)
+                sem_scale = (
+                    self.attn_scale
+                    if self.attn_scale is not None
+                    else (1.0 / math.sqrt(float(self.head_dim)))
+                )
+                sem_logits = torch.matmul(q_tail, k_tier0.transpose(-2, -1)) * sem_scale
+                sem_probs = F.softmax(sem_logits, dim=-1)[0]  # (H_q, Q_t, M_slots)
+                slot_scores = sem_probs.amax(dim=(0, 1)).detach().cpu().numpy()
+                best_by_blk: dict[int, float] = {}
+                for s_i in range(len(blk_ids_np)):
+                    if not elig_mask_np[s_i]:
+                        continue
+                    b_id = int(blk_ids_np[s_i])
+                    sc = float(slot_scores[s_i])
+                    if sc > best_by_blk.get(b_id, -1.0):
+                        best_by_blk[b_id] = sc
+                remaining = ctx.semantic_top_k - len(ctx.scratchpad.semantic_promoted_indices)
+                k_pick = min(max(1, ctx.semantic_step_budget), remaining)
+                if best_by_blk and k_pick > 0:
+                    picked = [
+                        b for b, _ in sorted(best_by_blk.items(), key=lambda kv: (-kv[1], kv[0]))[:k_pick]
+                    ]
+                    ctx.cache.promote_semantic_blocks(
+                        ctx.scratchpad,
+                        picked,
+                        expand_right_neighbor=True,
+                        also_promote_sink=True,
+                    )
+
         # Gather background summaries + promoted raw blocks (Fork-on-Query + optional KVA split prefill).
         # Under Layer-Selective Retrieval Tiering (MSA2 App. F), non-critical layers use their own
         # inclusion-exclusion `non_critical_background` and skip non-sink raw `k8v4` H2D transfers.
@@ -654,6 +744,10 @@ class Photon2AttentionProxy(nn.Module):
         ctx.mass_stats_by_layer[self.layer_idx] = mass_stats
 
         merged = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_heads * self.head_dim)
+        if q_gate is not None:
+            merged = merged * torch.sigmoid(
+                q_gate.reshape(bsz, seq_len, self.n_heads * self.head_dim)
+            )
         proj = self.wrapped.o_proj(merged)
         if self.hf_tuple_output:
             return proj, None
@@ -673,6 +767,7 @@ class Photon2AttachHandle:
     _ctx_local: threading.local
     n_sliding_layers: int = 0
     n_nope_layers: int = 0
+    n_recurrent_layers: int = 0
 
     def set_context(self, ctx: _ActiveExecutionContext | None) -> None:
         self._ctx_local.ctx = ctx
@@ -745,12 +840,22 @@ def attach_photon2(
 
     global_idx = 0
     swa_idx = 0
+    rec_idx = 0
     nope_count = 0
     first_global_proxy: Photon2AttentionProxy | None = None
 
     for parent in list(model.modules()):
         for child_name, child in list(parent.named_children()):
-            if _is_4proj_attention(child):
+            if is_gated_deltanet_module(child):
+                rec_proxy = Photon2RecurrentProxy(
+                    child,
+                    rec_idx=rec_idx,
+                    ctx_provider=lambda: getattr(ctx_local, "ctx", None),
+                )
+                setattr(parent, child_name, rec_proxy)
+                wrapped_paths.append((parent, child_name, child))
+                rec_idx += 1
+            elif _is_4proj_attention(child):
                 use_tuple = (
                     _detect_hf_tuple_output(child)
                     if hf_tuple_output is None
@@ -795,6 +900,7 @@ def attach_photon2(
         _ctx_local=ctx_local,
         n_sliding_layers=swa_idx,
         n_nope_layers=nope_count,
+        n_recurrent_layers=rec_idx,
     )
 
 
@@ -832,6 +938,7 @@ class TorchForwardReport:
     confidence_margin: float
     kva_compacted_tokens: int = 0
     layer_tier_kv_reduction_pct: float = 0.0
+    semantic_promoted_block_indices: tuple[int, ...] = ()
 
 
 def _extract_logits(model_out: Any) -> torch.Tensor:
@@ -887,6 +994,7 @@ class TorchDecodeReport:
     confidence_margin: float
     kva_compacted_tokens: int = 0
     layer_tier_kv_reduction_pct: float = 0.0
+    semantic_promoted_block_indices: tuple[int, ...] = ()
 
 
 class HFTokenizerAdapter:
@@ -933,7 +1041,7 @@ class Photon2TorchEngine:
         self._swa_windows: dict[int, int] = {
             getattr(parent, name_attr).swa_idx: int(getattr(parent, name_attr).sliding_window or 0)
             for parent, name_attr, _ in self.handle.wrapped_paths
-            if getattr(parent, name_attr).is_sliding
+            if getattr(getattr(parent, name_attr), "is_sliding", False)
         }
         self._swa_checkpoints: dict[tuple[str, str], dict[int, tuple[np.ndarray, np.ndarray]]] = {}
         self.layer_tier_profile: LayerTierProfile | None = None
@@ -1097,7 +1205,7 @@ class Photon2TorchEngine:
         proxy_by_layer: dict[int, Photon2AttentionProxy] = {}
         for parent, child_name, _ in self.handle.wrapped_paths:
             proxy = getattr(parent, child_name)
-            if not proxy.is_sliding and proxy.layer_idx >= 0:
+            if isinstance(proxy, Photon2AttentionProxy) and not proxy.is_sliding and proxy.layer_idx >= 0:
                 proxy_by_layer[proxy.layer_idx] = proxy
 
         sensitivity: dict[int, float] = {}
@@ -1278,6 +1386,66 @@ class Photon2TorchEngine:
                 )
         return extracted
 
+    def _collect_recurrent_milestones(self, ctx: _ActiveExecutionContext) -> dict[int, np.ndarray]:
+        """Pack captured block-boundary DeltaNet states into NVMe-persistable milestone payloads."""
+        if self.handle.n_recurrent_layers <= 0 or not ctx.captured_recurrent_milestones:
+            return {}
+        packed: dict[int, np.ndarray] = {}
+        for abs_end_tok, states_by_rec in ctx.captured_recurrent_milestones.items():
+            if len(states_by_rec) == self.handle.n_recurrent_layers:
+                packed[int(abs_end_tok)] = pack_recurrent_milestone(states_by_rec)
+        return packed
+
+    def _seed_recurrent_from_match(
+        self,
+        match: RadixMatchResult,
+        ctx: _ActiveExecutionContext,
+    ) -> bool:
+        """Restore exact seekable DeltaNet `(conv_state, recurrent_state)` at `match.node`."""
+        if self.handle.n_recurrent_layers <= 0 or match.node is None:
+            return False
+        ms = match.node.recurrent_milestone or match.milestone
+        if ms is None or ms.token_offset != match.matched_tokens:
+            return False
+        unpacked = unpack_recurrent_milestone(ms.state_tensor)
+        if not unpacked or len(unpacked) != self.handle.n_recurrent_layers:
+            return False
+        model_dtype = next(self.model.parameters()).dtype
+        for rec_idx, st in unpacked.items():
+            rec_t = (
+                torch.from_numpy(st.recurrent_state)
+                .unsqueeze(0)
+                .to(device=self.device, dtype=torch.float32)
+            )
+            conv_t = (
+                torch.from_numpy(st.conv_state)
+                .unsqueeze(0)
+                .to(device=self.device, dtype=model_dtype)
+                if st.conv_state is not None
+                else None
+            )
+            ctx.recurrent_state_by_layer[rec_idx] = (conv_t, rec_t)
+        ctx.use_recurrent_state_cache = True
+        return True
+
+    def _milestone_rel_ends_for_slice(
+        self,
+        compiled: CompiledPrompt,
+        match: RadixMatchResult,
+        *,
+        chunk_start_tok: int,
+        chunk_len: int,
+    ) -> tuple[int, ...]:
+        """Return relative block-end offsets inside `[chunk_start_tok, chunk_start_tok + chunk_len]`."""
+        if self.handle.n_recurrent_layers <= 0:
+            return ()
+        cuts: list[int] = []
+        for blk in compiled.left_aligned_blocks[match.matched_blocks :]:
+            rel_end = blk.end_token - chunk_start_tok
+            if 0 < rel_end <= chunk_len:
+                cuts.append(rel_end)
+        return tuple(cuts)
+
     def _commit_raw_blocks_and_audit(
         self,
         compiled: CompiledPrompt,
@@ -1287,7 +1455,12 @@ class Photon2TorchEngine:
         audit_breakers: bool,
     ) -> tuple[int, int]:
         if new_raw_kv and compiled.total_tokens >= self.cache.min_prefix_tokens:
-            self.cache.commit_prefix(compiled, new_raw_kv)
+            rec_milestones = self._collect_recurrent_milestones(ctx)
+            self.cache.commit_prefix(
+                compiled,
+                new_raw_kv,
+                recurrent_milestones=rec_milestones or None,
+            )
 
         zb_violations = 0
         zb_checks = 0
@@ -1400,6 +1573,29 @@ class Photon2TorchEngine:
         ctx.use_swa_kv_cache = True
         return prior_np
 
+    def _select_semantic_routing_layers(self, semantic_top_k: int) -> tuple[frozenset[int], int]:
+        """Select up to 4 progressive depth checkpoints for zero-extra-pass semantic routing."""
+        k_sem = max(0, int(semantic_top_k))
+        if k_sem <= 0 or self.handle.n_layers <= 0:
+            return frozenset(), 0
+        n_l = self.handle.n_layers
+        if self._critical_layers:
+            ordered = sorted(self._critical_layers)
+            if len(ordered) <= 4:
+                chosen = ordered
+            else:
+                idxs = np.linspace(0, len(ordered) - 1, 4).round().astype(int)
+                chosen = sorted({ordered[int(i)] for i in idxs})
+        elif n_l <= 4:
+            chosen = list(range(n_l))
+        else:
+            lo = max(1, n_l // 4)
+            hi = min(n_l - 1, (3 * n_l) // 4)
+            idxs = np.linspace(lo, hi, 4).round().astype(int)
+            chosen = sorted({int(i) for i in idxs})
+        step_budget = max(1, math.ceil(k_sem / max(1, len(chosen))))
+        return frozenset(chosen), step_budget
+
     def _run_prefill(
         self,
         compiled: CompiledPrompt,
@@ -1411,10 +1607,12 @@ class Photon2TorchEngine:
         kva_chunk_size: int,
         use_active_kv_cache: bool,
         audit_breakers: bool,
+        semantic_top_k: int = 0,
     ) -> tuple[torch.Tensor, _ActiveExecutionContext, int, int, int]:
         """Run either standard single-shot prefill or chunked KVA Split Prefill (bounded VRAM)."""
         start_tok = match.matched_tokens
         total_uncached = len(uncached_tokens)
+        sem_layers, sem_budget = self._select_semantic_routing_layers(semantic_top_k)
 
         split_rel = 0
         if (
@@ -1439,8 +1637,17 @@ class Photon2TorchEngine:
                 use_active_kv_cache=use_active_kv_cache,
                 use_swa_kv_cache=use_active_kv_cache,
                 critical_layers=self._critical_layers,
+                cache=self.cache,
+                semantic_top_k=max(0, int(semantic_top_k)),
+                semantic_routing_layers=sem_layers,
+                semantic_step_budget=sem_budget,
+                use_recurrent_state_cache=use_active_kv_cache,
+                recurrent_milestone_rel_ends=self._milestone_rel_ends_for_slice(
+                    compiled, match, chunk_start_tok=start_tok, chunk_len=len(uncached_tokens)
+                ),
             )
             prior_swa = self._seed_swa_from_match(compiled, match, ctx)
+            self._seed_recurrent_from_match(match, ctx)
             self.handle.set_context(ctx)
             logits = self._call_model(input_ids, position_offset=start_tok)
             self._save_swa_checkpoints(
@@ -1475,9 +1682,11 @@ class Photon2TorchEngine:
             use_active_kv_cache=False,
             use_swa_kv_cache=True,
             critical_layers=self._critical_layers,
+            use_recurrent_state_cache=True,
         )
         self.handle.set_context(ctx)
         prior_swa = self._seed_swa_from_match(compiled, match, ctx)
+        self._seed_recurrent_from_match(match, ctx)
 
         # Keep only a tiny 4-block sample in host RAM for Zero-Breaker auditing while
         # streaming every chunk's raw blocks directly to k8v4 NVMe (O(chunk_size) host RAM!).
@@ -1497,6 +1706,10 @@ class Photon2TorchEngine:
             ctx.position_offset = chunk_abs
             ctx.capture_kv_by_layer.clear()
             ctx.capture_swa_by_layer.clear()
+            ctx.captured_recurrent_milestones.clear()
+            ctx.recurrent_milestone_rel_ends = self._milestone_rel_ends_for_slice(
+                compiled, match, chunk_start_tok=chunk_abs, chunk_len=(c_end - c_rel)
+            )
             self._call_model(chunk_ids, position_offset=chunk_abs)
             prior_swa = self._save_swa_checkpoints(
                 compiled, match, ctx, chunk_start_tok=chunk_abs, prior_swa=prior_swa
@@ -1570,8 +1783,15 @@ class Photon2TorchEngine:
 
             # Stream this chunk straight to Tier 2 k8v4 NVMe and drop host float32 buffers immediately
             if chunk_blocks and compiled.total_tokens >= self.cache.min_prefix_tokens:
-                self.cache.commit_prefix(compiled, chunk_blocks, save_manifest=False)
+                rec_ms = self._collect_recurrent_milestones(ctx)
+                self.cache.commit_prefix(
+                    compiled,
+                    chunk_blocks,
+                    recurrent_milestones=rec_ms or None,
+                    save_manifest=False,
+                )
                 committed_any_chunk = True
+            ctx.captured_recurrent_milestones.clear()
             chunk_blocks.clear()
 
         if pending_leaves:
@@ -1599,6 +1819,10 @@ class Photon2TorchEngine:
         ctx.position_offset = tail_abs
         ctx.capture_kv_by_layer.clear()
         ctx.capture_swa_by_layer.clear()
+        ctx.captured_recurrent_milestones.clear()
+        ctx.recurrent_milestone_rel_ends = self._milestone_rel_ends_for_slice(
+            compiled, match, chunk_start_tok=tail_abs, chunk_len=len(uncached_tokens) - split_rel
+        )
         ctx.capture_q = audit_breakers
         ctx.use_active_kv_cache = use_active_kv_cache
         logits = self._call_model(tail_ids, position_offset=tail_abs)
@@ -1611,7 +1835,13 @@ class Photon2TorchEngine:
         )
         ctx.capture_kv_by_layer.clear()
         if tail_blocks and compiled.total_tokens >= self.cache.min_prefix_tokens:
-            self.cache.commit_prefix(compiled, tail_blocks, save_manifest=True)
+            tail_rec_ms = self._collect_recurrent_milestones(ctx)
+            self.cache.commit_prefix(
+                compiled,
+                tail_blocks,
+                recurrent_milestones=tail_rec_ms or None,
+                save_manifest=True,
+            )
         elif committed_any_chunk:
             self.cache.save_manifest()
 
@@ -1647,6 +1877,7 @@ class Photon2TorchEngine:
         compiled: CompiledPrompt,
         *,
         top_k_evidence: int = 6,
+        semantic_top_k: int = 0,
         audit_breakers: bool = True,
         kva_split_ratio: float | None = None,
         kva_chunk_size: int = 256,
@@ -1666,6 +1897,7 @@ class Photon2TorchEngine:
                 top_k_evidence=top_k_evidence,
                 build_non_critical_tier=(self._critical_layers is not None),
                 non_critical_top_k=self._non_critical_top_k,
+                force_pin_sink=(semantic_top_k > 0),
             )
 
         try:
@@ -1678,6 +1910,7 @@ class Photon2TorchEngine:
                 kva_chunk_size=kva_chunk_size,
                 use_active_kv_cache=False,
                 audit_breakers=audit_breakers,
+                semantic_top_k=semantic_top_k,
             )
         finally:
             self.handle.set_context(None)
@@ -1688,10 +1921,12 @@ class Photon2TorchEngine:
         confidence = min(0.99, 0.50 + 0.50 * margin)
 
         promoted = scratchpad.promoted_block_indices if scratchpad is not None else ()
+        sem_promoted = scratchpad.semantic_promoted_indices if scratchpad is not None else ()
         if scratchpad is not None:
             scratchpad.release()
         ctx.swa_kv_by_layer.clear()
         ctx.kva_pinned_kv_by_layer.clear()
+        ctx.recurrent_state_by_layer.clear()
 
         _sync_device(self.device)
         ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -1724,6 +1959,7 @@ class Photon2TorchEngine:
             confidence_margin=confidence,
             kva_compacted_tokens=kva_compacted,
             layer_tier_kv_reduction_pct=kv_red_pct,
+            semantic_promoted_block_indices=sem_promoted,
         )
 
     @torch.no_grad()
@@ -1736,6 +1972,7 @@ class Photon2TorchEngine:
         top_p: float = 1.0,
         stop_token_ids: Sequence[int] = (),
         top_k_evidence: int = 6,
+        semantic_top_k: int = 0,
         audit_breakers: bool = True,
         seed: int | None = None,
         kva_split_ratio: float | None = None,
@@ -1770,6 +2007,7 @@ class Photon2TorchEngine:
                 top_k_evidence=top_k_evidence,
                 build_non_critical_tier=(self._critical_layers is not None),
                 non_critical_top_k=self._non_critical_top_k,
+                force_pin_sink=(semantic_top_k > 0),
             )
 
         generated: list[int] = []
@@ -1791,6 +2029,7 @@ class Photon2TorchEngine:
                 kva_chunk_size=kva_chunk_size,
                 use_active_kv_cache=True,
                 audit_breakers=audit_breakers,
+                semantic_top_k=semantic_top_k,
             )
             _sync_device(self.device)
             ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -1804,6 +2043,7 @@ class Photon2TorchEngine:
             # Stop capturing prefill buffers during O(1) decode steps
             ctx.capture_kv = False
             ctx.capture_q = False
+            ctx.recurrent_milestone_rel_ends = ()
             next_pos = compiled.total_tokens
 
             for step_idx in range(max_new_tokens):
@@ -1824,7 +2064,9 @@ class Photon2TorchEngine:
                 ctx.active_kv_by_layer.clear()
                 ctx.swa_kv_by_layer.clear()
                 ctx.kva_pinned_kv_by_layer.clear()
+                ctx.recurrent_state_by_layer.clear()
             promoted = scratchpad.promoted_block_indices if scratchpad is not None else ()
+            sem_promoted = scratchpad.semantic_promoted_indices if scratchpad is not None else ()
             if scratchpad is not None:
                 scratchpad.release()
 
@@ -1845,7 +2087,10 @@ class Photon2TorchEngine:
             baseline_cost_usd=0.0,
             backend_name=self.name,
         )
-        total_wrapped = max(1, self.handle.n_layers + self.handle.n_sliding_layers)
+        total_wrapped = max(
+            1,
+            self.handle.n_layers + self.handle.n_sliding_layers + self.handle.n_recurrent_layers,
+        )
         q_per_layer = (ctx.total_q_tokens_projected if ctx is not None else 0) // total_wrapped
         kv_red_pct = (
             100.0 * (1.0 - (ctx.promoted_blocks_transferred / float(ctx.promoted_blocks_possible)))
@@ -1865,6 +2110,7 @@ class Photon2TorchEngine:
             confidence_margin=confidence,
             kva_compacted_tokens=kva_compacted,
             layer_tier_kv_reduction_pct=kv_red_pct,
+            semantic_promoted_block_indices=sem_promoted,
         )
 
     def generate(

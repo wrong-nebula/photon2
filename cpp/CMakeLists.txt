@@ -50,6 +50,7 @@ endif()
 # Static library: libphoton2_ggml.a
 add_library(photon2_ggml STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/photon2_ggml_adapter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/llama_photon2_hook.cpp"
     $<TARGET_OBJECTS:photon2_core_kernels>
 )
 set_target_properties(photon2_ggml PROPERTIES
@@ -77,6 +78,7 @@ add_library(photon2::ggml ALIAS photon2_ggml)
 if (PHOTON2_BUILD_SHARED)
     add_library(photon2_ggml_shared SHARED
         "${CMAKE_CURRENT_SOURCE_DIR}/photon2_ggml_adapter.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/llama_photon2_hook.cpp"
         $<TARGET_OBJECTS:photon2_core_kernels>
     )
     set_target_properties(photon2_ggml_shared PROPERTIES
@@ -100,7 +102,7 @@ if (PHOTON2_BUILD_SHARED)
     add_library(photon2::ggml_shared ALIAS photon2_ggml_shared)
 endif()
 
-# Standalone CTest verification binary
+# Standalone CTest verification binaries
 if (PHOTON2_BUILD_TESTS)
     include(CTest)
     add_executable(test_ggml_adapter
@@ -113,4 +115,15 @@ if (PHOTON2_BUILD_TESTS)
         target_compile_options(test_ggml_adapter PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME test_ggml_adapter COMMAND test_ggml_adapter)
+
+    add_executable(test_llama_hook
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_llama_hook.cpp"
+    )
+    target_link_libraries(test_llama_hook PRIVATE photon2::ggml)
+    if (MSVC)
+        target_compile_options(test_llama_hook PRIVATE /W4 /WX)
+    else()
+        target_compile_options(test_llama_hook PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME test_llama_hook COMMAND test_llama_hook)
 endif()

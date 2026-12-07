@@ -316,6 +316,22 @@ public:
     );
 
     /**
+     * Layer-Selective Retrieval Tiering variant of `fork_and_restore`:
+     * loads the union of requested `.pk8v4` blocks from Tier 2 NVMe once, then
+     * materializes each layer `l` with ONLY `per_layer_promote_blocks[l]` raw blocks
+     * and exact per-layer inclusion-exclusion residual Semigroup background.
+     */
+    p2_status_t fork_and_restore_tiered(
+        const Hash128 &namespace_hash,
+        const int32_t *token_ids,
+        uint32_t n_tokens,
+        const std::vector<std::vector<uint32_t>> &per_layer_promote_blocks,
+        RestoredAttentionContext *out_context,
+        GgmlKvDtype output_dtype = GgmlKvDtype::F32,
+        uint32_t target_position_offset = kPosKeepOriginal
+    );
+
+    /**
      * Pre-RoPE order-independent document block reuse: looks up a previously cached
      * leaf block by pure token content hash (independent of its prior prefix position),
      * reloads its `.pk8v4` payload from NVMe/RAM, dequantizes, and applies RoPE at
@@ -350,6 +366,20 @@ private:
 p2_status_t scratchpad_materialize_layers(
     const p2_scratchpad_t *scratchpad,
     GgmlKvDtype output_dtype,
+    std::vector<LayerRestoredKv> *out_layers,
+    double *out_total_mass = nullptr
+);
+
+/**
+ * Layer-selective variant: materializes each layer `l` with its own promoted block
+ * subset `per_layer_promote_blocks[l]` (must be a subset of blocks already promoted
+ * into `scratchpad`), recomputing exact inclusion-exclusion residual Semigroup
+ * summaries per layer so total token mass is strictly conserved on every layer.
+ */
+p2_status_t scratchpad_materialize_layers_tiered(
+    const p2_scratchpad_t *scratchpad,
+    GgmlKvDtype output_dtype,
+    const std::vector<std::vector<uint32_t>> &per_layer_promote_blocks,
     std::vector<LayerRestoredKv> *out_layers,
     double *out_total_mass = nullptr
 );

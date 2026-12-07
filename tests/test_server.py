@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from photon2.server import Photon2GatewayApp, create_gateway_app, create_gateway_server
 
 
@@ -29,6 +31,7 @@ def _sample_doc_text() -> str:
 
 
 def test_http_gateway_all_endpoints_and_torch_backend(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
     app, _ = create_gateway_app(
         ssd_cache_dir=tmp_path / "gw_ssd",
         encrypt_ssd=True,

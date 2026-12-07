@@ -58,7 +58,11 @@ jobs:
             cpp/photon2_ggml_adapter.cpp cpp/test_ggml_adapter.cpp /tmp/photon2_core.o \
             $LINK_MATH -o /tmp/test_ggml_adapter
           /tmp/test_ggml_adapter
-          rm -f /tmp/photon2_core.o /tmp/test_ggml_adapter
+          "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -pthread -Iinclude -Icpp \
+            cpp/photon2_ggml_adapter.cpp cpp/llama_photon2_hook.cpp cpp/test_llama_hook.cpp /tmp/photon2_core.o \
+            $LINK_MATH -o /tmp/test_llama_hook
+          /tmp/test_llama_hook
+          rm -f /tmp/photon2_core.o /tmp/test_ggml_adapter /tmp/test_llama_hook
 
       - name: Verify CMake build and CTest for libphoton2_ggml
         run: |

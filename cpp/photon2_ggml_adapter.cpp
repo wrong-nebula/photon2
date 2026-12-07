@@ -1567,6 +1567,148 @@ p2_status_t scratchpad_materialize_layers(
     return P2_OK;
 }
 
+p2_status_t scratchpad_materialize_layers_tiered(
+    const p2_scratchpad_t *scratchpad,
+    GgmlKvDtype output_dtype,
+    const std::vector<std::vector<uint32_t>> &per_layer_promote_blocks,
+    std::vector<LayerRestoredKv> *out_layers,
+    double *out_total_mass
+) {
+    if (!scratchpad || !out_layers) {
+        return P2_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(scratchpad->mu);
+
+    const uint32_t n_layers = scratchpad->shape_snapshot.n_layers;
+    const uint32_t h_kv = scratchpad->shape_snapshot.n_heads_kv;
+    const uint32_t d = scratchpad->shape_snapshot.head_dim;
+    if (per_layer_promote_blocks.size() != n_layers) {
+        return P2_ERR_INVALID_ARG;
+    }
+
+    std::vector<LayerRestoredKv> layers(n_layers);
+    double conserved_mass = 0.0;
+
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        std::set<uint32_t> layer_promoted_set;
+        for (uint32_t blk_idx : per_layer_promote_blocks[l]) {
+            if (scratchpad->promoted_blocks.find(blk_idx) != scratchpad->promoted_blocks.end()) {
+                layer_promoted_set.insert(blk_idx);
+            }
+        }
+
+        /* Exact per-layer inclusion-exclusion residual background */
+        std::vector<SemigroupSlot> bg;
+        for (const SemigroupSlot &super_slot : scratchpad->base_superblocks[l]) {
+            std::optional<SemigroupSlot> cur = super_slot;
+            for (uint32_t blk_idx : super_slot.block_indices) {
+                if (layer_promoted_set.find(blk_idx) == layer_promoted_set.end()) {
+                    continue;
+                }
+                auto it_node = scratchpad->block_lookup.find(blk_idx);
+                if (it_node == scratchpad->block_lookup.end()) {
+                    continue;
+                }
+                const p2_radix_node_t *leaf_node = it_node->second;
+                if (l >= leaf_node->leaf_summaries.size()) {
+                    continue;
+                }
+                cur = semigroup_subtract_leaf(*cur, leaf_node->leaf_summaries[l]);
+                if (!cur.has_value()) {
+                    break;
+                }
+            }
+            if (cur.has_value()) {
+                bg.push_back(std::move(*cur));
+            }
+        }
+
+        LayerRestoredKv &dst = layers[l];
+        dst.layer_idx = l;
+        dst.n_heads_kv = h_kv;
+        dst.head_dim = d;
+        dst.background_slots = std::move(bg);
+        dst.n_background_slots = static_cast<uint32_t>(dst.background_slots.size());
+
+        uint32_t n_raw_tokens = 0u;
+        for (uint32_t blk_idx : layer_promoted_set) {
+            const auto it_p = scratchpad->promoted_blocks.find(blk_idx);
+            if (it_p != scratchpad->promoted_blocks.end()) {
+                dst.promoted_block_indices.push_back(blk_idx);
+                n_raw_tokens += it_p->second.n_tokens;
+            }
+        }
+        dst.n_promoted_tokens = n_raw_tokens;
+        dst.total_kv_slots = dst.n_background_slots + dst.n_promoted_tokens;
+
+        const size_t total_elems =
+            static_cast<size_t>(h_kv) * static_cast<size_t>(dst.total_kv_slots) * static_cast<size_t>(d);
+        dst.k_fp32.assign(total_elems, 0.0f);
+        dst.v_fp32.assign(total_elems, 0.0f);
+        dst.attn_log_mass_bias.assign(dst.total_kv_slots, 0.0f);
+
+        double layer_mass = 0.0;
+
+        /* 1. Pack residual Semigroup background slots [0 .. n_background_slots - 1] */
+        for (uint32_t s = 0; s < dst.n_background_slots; ++s) {
+            const SemigroupSlot &slot = dst.background_slots[s];
+            dst.attn_log_mass_bias[s] = slot.log_mass_bias;
+            layer_mass += static_cast<double>(slot.mass);
+            for (uint32_t h = 0; h < h_kv; ++h) {
+                const float *ks = slot.k_summary.data() + static_cast<size_t>(h) * d;
+                const float *vs = slot.v_summary.data() + static_cast<size_t>(h) * d;
+                float *kd = dst.k_fp32.data() +
+                            (static_cast<size_t>(h) * dst.total_kv_slots + s) * d;
+                float *vd = dst.v_fp32.data() +
+                            (static_cast<size_t>(h) * dst.total_kv_slots + s) * d;
+                std::memcpy(kd, ks, static_cast<size_t>(d) * sizeof(float));
+                std::memcpy(vd, vs, static_cast<size_t>(d) * sizeof(float));
+            }
+        }
+
+        /* 2. Pack layer-selected promoted raw tokens [n_background_slots .. total_kv_slots - 1] */
+        uint32_t cursor = dst.n_background_slots;
+        for (uint32_t blk_idx : dst.promoted_block_indices) {
+            const PromotedBlockData &pblk = scratchpad->promoted_blocks.at(blk_idx);
+            const uint32_t t_len = pblk.n_tokens;
+            const float *k_src = pblk.k_fp32_per_layer[l].data();
+            const float *v_src = pblk.v_fp32_per_layer[l].data();
+            for (uint32_t h = 0; h < h_kv; ++h) {
+                const float *kh = k_src + static_cast<size_t>(h) * t_len * d;
+                const float *vh = v_src + static_cast<size_t>(h) * t_len * d;
+                float *kd = dst.k_fp32.data() +
+                            (static_cast<size_t>(h) * dst.total_kv_slots + cursor) * d;
+                float *vd = dst.v_fp32.data() +
+                            (static_cast<size_t>(h) * dst.total_kv_slots + cursor) * d;
+                std::memcpy(kd, kh, static_cast<size_t>(t_len) * d * sizeof(float));
+                std::memcpy(vd, vh, static_cast<size_t>(t_len) * d * sizeof(float));
+            }
+            for (uint32_t t = 0; t < t_len; ++t) {
+                dst.attn_log_mass_bias[cursor + t] = 0.0f;
+            }
+            cursor += t_len;
+            layer_mass += static_cast<double>(t_len);
+        }
+
+        if (output_dtype == GgmlKvDtype::F16) {
+            dst.k_fp16.resize(total_elems);
+            dst.v_fp16.resize(total_elems);
+            fp32_to_fp16_buffer(dst.k_fp32.data(), dst.k_fp16.data(), total_elems);
+            fp32_to_fp16_buffer(dst.v_fp32.data(), dst.v_fp16.data(), total_elems);
+        }
+
+        if (l == 0u) {
+            conserved_mass = layer_mass;
+        }
+    }
+
+    *out_layers = std::move(layers);
+    if (out_total_mass) {
+        *out_total_mass = conserved_mass;
+    }
+    return P2_OK;
+}
+
 uint32_t scratchpad_promoted_block_count(const p2_scratchpad_t *scratchpad) noexcept {
     if (!scratchpad) return 0u;
     std::lock_guard<std::mutex> lock(scratchpad->mu);
@@ -2016,6 +2158,88 @@ p2_status_t GgmlKvBridge::fork_and_restore(
 
     const p2_status_t mat_st = scratchpad_materialize_layers(
         sp, output_dtype, &out_context->layers, &out_context->total_mass_conserved);
+    if (mat_st != P2_OK) {
+        return mat_st;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_context->telemetry.ttft_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return P2_OK;
+}
+
+p2_status_t GgmlKvBridge::fork_and_restore_tiered(
+    const Hash128 &namespace_hash,
+    const int32_t *token_ids,
+    uint32_t n_tokens,
+    const std::vector<std::vector<uint32_t>> &per_layer_promote_blocks,
+    RestoredAttentionContext *out_context,
+    GgmlKvDtype output_dtype,
+    uint32_t target_position_offset
+) {
+    if (!cache_ || !out_context || per_layer_promote_blocks.size() != shape_.n_layers) {
+        return P2_ERR_INVALID_ARG;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    *out_context = RestoredAttentionContext{};
+
+    const p2_status_t m_st = match_prefix(namespace_hash, token_ids, n_tokens, &out_context->match);
+    if (m_st != P2_OK) {
+        return m_st;
+    }
+
+    out_context->telemetry.total_input_tokens = n_tokens;
+    out_context->telemetry.total_cached_tokens = out_context->match.matched_tokens;
+    out_context->telemetry.uncached_input_tokens = out_context->match.recompute_tokens;
+    out_context->telemetry.cache_tier = out_context->match.tier;
+    out_context->telemetry.promoted_raw_blocks = 0u;
+
+    if (out_context->match.node == nullptr) {
+        const auto t1 = std::chrono::steady_clock::now();
+        out_context->telemetry.ttft_ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return P2_OK;
+    }
+
+    /* Promote the sorted unique union once from Tier 2 NVMe */
+    std::set<uint32_t> union_set;
+    for (const auto &layer_blocks : per_layer_promote_blocks) {
+        union_set.insert(layer_blocks.begin(), layer_blocks.end());
+    }
+    std::vector<uint32_t> union_blocks(union_set.begin(), union_set.end());
+
+    p2_scratchpad_t *sp = nullptr;
+    const p2_status_t f_st = p2_scratchpad_fork(cache_, out_context->match.node, &sp);
+    if (f_st != P2_OK) {
+        return f_st;
+    }
+
+    struct ScratchpadGuard {
+        p2_scratchpad_t *ptr;
+        ~ScratchpadGuard() {
+            if (ptr) p2_scratchpad_release(ptr);
+        }
+    } guard{sp};
+
+    if (!union_blocks.empty()) {
+        const p2_status_t p_st = p2_scratchpad_promote_k8v4(
+            sp,
+            union_blocks.data(),
+            static_cast<uint32_t>(union_blocks.size()),
+            target_position_offset);
+        if (p_st != P2_OK) {
+            return p_st;
+        }
+        out_context->telemetry.promoted_raw_blocks = scratchpad_promoted_block_count(sp);
+    }
+
+    const p2_status_t mat_st = scratchpad_materialize_layers_tiered(
+        sp,
+        output_dtype,
+        per_layer_promote_blocks,
+        &out_context->layers,
+        &out_context->total_mass_conserved);
     if (mat_st != P2_OK) {
         return mat_st;
     }
