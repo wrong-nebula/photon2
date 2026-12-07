@@ -1,0 +1,37 @@
+photon2 (IPC-PHOTON v1 Reference Implementation)
+Copyright 2026 photon2 Contributors
+
+This software is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+INTELLECTUAL PROPERTY, RESEARCH ATTRIBUTION & ENTERPRISE NOTICE
+================================================================================
+
+1. Scope of the Apache-2.0 License
+   The Apache-2.0 license applies ONLY to the original source code and
+   documentation authored in this repository. It does NOT grant any rights,
+   licenses, or permissions to third-party patents, trademarks, model weights,
+   or third-party codebases.
+
+2. Research Inspiration & Third-Party Licenses
+   This project is an independent, experimental engineering implementation
+   exploring the intersection of:
+     - Implicit prompt-prefix caching design patterns (e.g., Google AI Studio /
+       Gemini Interactions API documentation).
+     - Hierarchical autoregressive modeling & KV compression research
+       (including Fujitsu Limited et al., "PHOTON: Hierarchical Autoregressive
+       Modeling for Lightspeed and Memory-Efficient Language Generation",
+       arXiv:2512.20687, ACL 2026).
+
+   Note that independent community PHOTON reconstructions such as
+   `kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` and `Altena-Works/Lux` are
+   published under Noncommercial No-Fee licenses (e.g., Noncommercial No-Fee
+   License 1.2), and underlying hierarchical architecture research may be
+   subject to patent rights held by Fujitsu Limited or other third parties.
+
+3. Enterprise / Commercial Users
+   No code from any Noncommercial No-Fee repository is copied into this
+   repository; however, enterprise and commercial users MUST independently
+   review applicable patent rights, research licenses, and third-party terms
+   (including Fujitsu PHOTON patent scope and Gemini API / OpenRouter Terms of
+   Service) with qualified IP counsel before any commercial deployment.

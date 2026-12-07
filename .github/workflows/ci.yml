@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with crypto, torch (CPU), and dev extras
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          else
+            python -m pip install torch
+          fi
+          python -m pip install -e ".[crypto,dev]"
+
+      - name: Build portable C11 shared library
+        run: python scripts/build_native.py
+
+      - name: Run full test suite
+        run: pytest -v
+
+      - name: Smoke-test CLI entrypoints
+        run: |
+          photon2 --help
+          photon2 bench
+          photon2 live-smoke --dry-run
+          photon2 eval

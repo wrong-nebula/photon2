@@ -1,0 +1,25 @@
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+
+# Compiled native shared libraries (rebuilt via `python3 scripts/build_native.py`)
+src/photon2/_libphoton2.dylib
+src/photon2/_libphoton2.so
+src/photon2/_libphoton2.dll
+*.o
+
+# Local secrets, caches, model weights & bundles
+.env
+.env.*
+*.gguf
+*.photon
+*.safetensors
+.DS_Store
