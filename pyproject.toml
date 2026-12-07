@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,47 @@ name = "photon2"
 version = "0.1.0"
 description = "Clean-room Implicit PHOTON Cache Engine: 4-Zone Prefix Compiler, 3-Tier Radix Hierarchical KV Cache (VRAM/RAM/k8v4-NVMe), Fork-on-Query Exactness, and Gemini 4 Hybrid Router."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "photon2 Contributors" },
+]
+keywords = [
+    "llm",
+    "kv-cache",
+    "prefix-caching",
+    "radix-cache",
+    "quantization",
+    "k8v4",
+    "llama-cpp",
+    "ggml",
+    "gemini",
+    "inference",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
 ]
+
+[project.urls]
+Homepage = "https://github.com/wrong-nebula/photon2"
+Repository = "https://github.com/wrong-nebula/photon2"
+Issues = "https://github.com/wrong-nebula/photon2/issues"
+Documentation = "https://github.com/wrong-nebula/photon2/blob/main/SPEC.md"
 
 [project.optional-dependencies]
 crypto = ["cryptography>=42.0"]
@@ -24,6 +60,23 @@ photon2 = "photon2.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+photon2 = ["_libphoton2.so", "_libphoton2.dylib", "_libphoton2.dll", "py.typed"]
+
+[tool.cibuildwheel]
+build = ["cp311-*", "cp312-*", "cp313-*"]
+skip = ["*-win32", "*-manylinux_i686", "*-musllinux_*", "pp*"]
+before-build = "python scripts/build_native.py"
+test-requires = ["pytest>=8.0"]
+test-command = "pytest {project}/tests -q"
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+
+[tool.cibuildwheel.macos]
+archs = ["arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -81,6 +81,8 @@ def compute_photon_sdpa(
     n_kv_heads: int | None = None,
     bg_gate: float = 0.0,
     causal_active: bool = True,
+    attn_scale: float | None = None,
+    sliding_window: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact joint SDPA over compressed Semigroup background + promoted raw blocks + active tail.
 
@@ -100,7 +102,7 @@ def compute_photon_sdpa(
     gqa_repeat = h_q // h_kv
     device = q.device
     dtype = q.dtype
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = float(attn_scale) if attn_scale is not None else (1.0 / math.sqrt(head_dim))
 
     def _expand_kv(t: torch.Tensor) -> torch.Tensor:
         if gqa_repeat == 1:
@@ -149,11 +151,14 @@ def compute_photon_sdpa(
     v_parts.append(v_act)
 
     act_bias = torch.zeros((bsz, h_q, t_q, t_a), device=device, dtype=torch.float32)
-    if causal_active and t_q > 1:
+    sw = int(sliding_window) if (sliding_window is not None and int(sliding_window) > 0) else None
+    if (causal_active and t_q > 1) or (sw is not None and t_a > 0):
         # Assume queries align to the last t_q positions of k_active
         q_pos = torch.arange(t_a - t_q, t_a, device=device)[:, None]
         k_pos = torch.arange(t_a, device=device)[None, :]
         mask = k_pos > q_pos
+        if sw is not None:
+            mask = mask | ((q_pos - k_pos) >= sw)
         act_bias = act_bias.masked_fill(mask[None, None, :, :], float("-inf"))
     bias_parts.append(act_bias)
 
@@ -314,8 +319,14 @@ class _ActiveExecutionContext:
 
     scratchpad: QueryScratchpad | None = None
     capture_kv_by_layer: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    capture_swa_by_layer: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     capture_q_by_layer: dict[int, np.ndarray] = field(default_factory=dict)
     active_kv_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    swa_kv_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    kva_bg_summaries: list[SemigroupSummary] = field(default_factory=list)
+    kva_pinned_kv_by_layer: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = field(
+        default_factory=dict
+    )
     mass_stats_by_layer: dict[int, dict[str, float]] = field(default_factory=dict)
     position_offset: int = 0
     bg_gate: float = 0.0
@@ -323,6 +334,7 @@ class _ActiveExecutionContext:
     capture_kv: bool = False
     capture_q: bool = False
     use_active_kv_cache: bool = False
+    use_swa_kv_cache: bool = False
     forward_calls: int = 0
     total_q_tokens_projected: int = 0
 
@@ -357,12 +369,22 @@ class Photon2AttentionProxy(nn.Module):
         layer_idx: int,
         ctx_provider: Callable[[], _ActiveExecutionContext | None],
         hf_tuple_output: bool = False,
+        swa_idx: int = -1,
     ) -> None:
         super().__init__()
         self.wrapped = wrapped
         self.layer_idx = int(layer_idx)
+        self.swa_idx = int(swa_idx)
         self._ctx_provider = ctx_provider
         self.hf_tuple_output = bool(hf_tuple_output)
+
+        # Auto-detect hybrid architecture traits (Gemma3 SWA/scaling, SmolLM3 per-layer NoPE)
+        raw_sw = getattr(wrapped, "sliding_window", None)
+        self.sliding_window: int | None = int(raw_sw) if (raw_sw is not None and int(raw_sw) > 0) else None
+        self.is_sliding: bool = bool(getattr(wrapped, "is_sliding", False) or self.sliding_window is not None)
+        raw_scale = getattr(wrapped, "scaling", None)
+        self.attn_scale: float | None = float(raw_scale) if raw_scale is not None else None
+        self.use_rope: bool = bool(getattr(wrapped, "use_rope", True))
 
         # Infer exact head geometry from weight shapes + optional HF config
         cfg = getattr(wrapped, "config", None)
@@ -444,11 +466,13 @@ class Photon2AttentionProxy(nn.Module):
         k_pre = k_pre.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Prefer exact HF-supplied `position_embeddings=(cos, sin)` when available (transformers 5.x)
-        if position_embeddings is not None and ctx.rope_layout != RoPELayout.NOPE:
+        # Prefer exact HF-supplied `position_embeddings=(cos, sin)` when available (transformers 5.x).
+        # Respect per-layer NoPE (e.g. SmolLM3 `use_rope=0`) by leaving Q/K unrotated.
+        apply_layer_rope = self.use_rope and ctx.rope_layout != RoPELayout.NOPE
+        if apply_layer_rope and position_embeddings is not None:
             q_rot, k_rot = _apply_hf_position_embeddings(q, k_pre, position_embeddings)
-        elif ctx.rope_layout != RoPELayout.NOPE:
-            if ctx.use_active_kv_cache or position_ids is None:
+        elif apply_layer_rope:
+            if ctx.use_active_kv_cache or ctx.use_swa_kv_cache or position_ids is None:
                 pos = torch.arange(
                     ctx.position_offset, ctx.position_offset + seq_len, device=device, dtype=torch.long
                 )
@@ -460,9 +484,55 @@ class Photon2AttentionProxy(nn.Module):
             q_rot = q
             k_rot = k_pre
 
+        # Sliding-window attention layers (e.g., Gemma 3 5:1 SWA): exact O(W) ring buffer only,
+        # never consuming global Radix Cache / NVMe k8v4 slots.
+        if self.is_sliding:
+            if ctx.capture_kv:
+                ctx.capture_swa_by_layer[self.swa_idx] = (
+                    k_rot[0].detach().cpu().float().numpy(),
+                    v[0].detach().cpu().float().numpy(),
+                )
+            if ctx.use_active_kv_cache or ctx.use_swa_kv_cache:
+                prev_swa = ctx.swa_kv_by_layer.get(self.swa_idx)
+                if prev_swa is None:
+                    k_swa, v_swa = k_rot, v
+                else:
+                    k_swa = torch.cat([prev_swa[0], k_rot], dim=2)
+                    v_swa = torch.cat([prev_swa[1], v], dim=2)
+                if self.sliding_window is not None and k_swa.shape[2] > self.sliding_window:
+                    keep = self.sliding_window
+                    # Preserve full current chunk plus up to (W - 1) prior tokens for exact SDPA
+                    keep_len = max(keep, seq_len + keep - 1)
+                    k_swa_run = k_swa[:, :, -keep_len:, :]
+                    v_swa_run = v_swa[:, :, -keep_len:, :]
+                    ctx.swa_kv_by_layer[self.swa_idx] = (
+                        k_swa[:, :, -keep:, :],
+                        v_swa[:, :, -keep:, :],
+                    )
+                else:
+                    k_swa_run, v_swa_run = k_swa, v_swa
+                    ctx.swa_kv_by_layer[self.swa_idx] = (k_swa, v_swa)
+            else:
+                k_swa_run, v_swa_run = k_rot, v
+
+            attn_out, _ = compute_photon_sdpa(
+                q_rot,
+                k_active=k_swa_run,
+                v_active=v_swa_run,
+                n_kv_heads=self.n_kv_heads,
+                causal_active=True,
+                attn_scale=self.attn_scale,
+                sliding_window=self.sliding_window,
+            )
+            merged = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_heads * self.head_dim)
+            proj = self.wrapped.o_proj(merged)
+            if self.hf_tuple_output:
+                return proj, None
+            return proj
+
         # Capture KV for committing into the 3-Tier Implicit Radix Cache (Pre-RoPE or Post-RoPE)
         if ctx.capture_kv:
-            k_store = k_pre if ctx.rope_layout == RoPELayout.PRE_ROPE else k_rot
+            k_store = k_pre if (ctx.rope_layout == RoPELayout.PRE_ROPE or not self.use_rope) else k_rot
             ctx.capture_kv_by_layer[self.layer_idx] = (
                 k_store[0].detach().cpu().float().numpy(),
                 v[0].detach().cpu().float().numpy(),
@@ -482,11 +552,11 @@ class Photon2AttentionProxy(nn.Module):
         else:
             k_active_full, v_active_full = k_rot, v
 
-        # Gather background summaries + promoted raw blocks from Fork-on-Query scratchpad
-        bg_summaries: Sequence[SemigroupSummary] = ()
+        # Gather background summaries + promoted raw blocks (Fork-on-Query + optional KVA split prefill)
+        bg_list: list[SemigroupSummary] = []
         promoted_tensors: list[tuple[torch.Tensor, torch.Tensor]] = []
         if ctx.scratchpad is not None:
-            bg_summaries = ctx.scratchpad.compressed_background
+            bg_list.extend(ctx.scratchpad.compressed_background)
             h_start = self.layer_idx * self.n_kv_heads
             h_end = h_start + self.n_kv_heads
             for blk_idx in ctx.scratchpad.promoted_block_indices:
@@ -497,17 +567,23 @@ class Photon2AttentionProxy(nn.Module):
                 k_t = torch.from_numpy(k_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=q.dtype)
                 v_t = torch.from_numpy(v_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=q.dtype)
                 promoted_tensors.append((k_t, v_t))
+        if ctx.kva_bg_summaries:
+            bg_list.extend(ctx.kva_bg_summaries)
+        pinned_kva = ctx.kva_pinned_kv_by_layer.get(self.layer_idx)
+        if pinned_kva:
+            promoted_tensors.extend(pinned_kva)
 
         attn_out, mass_stats = compute_photon_sdpa(
             q_rot,
             k_active=k_active_full,
             v_active=v_active_full,
-            bg_summaries=bg_summaries,
+            bg_summaries=bg_list,
             promoted_raw_kv=promoted_tensors,
             layer_idx=self.layer_idx,
             n_kv_heads=self.n_kv_heads,
             bg_gate=ctx.bg_gate,
             causal_active=(seq_len > 1),
+            attn_scale=self.attn_scale,
         )
         ctx.mass_stats_by_layer[self.layer_idx] = mass_stats
 
@@ -529,6 +605,8 @@ class Photon2AttachHandle:
     head_dim: int
     weight_fingerprint: str
     _ctx_local: threading.local
+    n_sliding_layers: int = 0
+    n_nope_layers: int = 0
 
     def set_context(self, ctx: _ActiveExecutionContext | None) -> None:
         self._ctx_local.ctx = ctx
@@ -548,17 +626,32 @@ def compute_model_weight_fingerprint(model: nn.Module) -> str:
     return h.hexdigest()
 
 
-def _is_global_4proj_attention(mod: nn.Module) -> bool:
-    """Detect standard global attention modules while skipping SWA / DeltaNet / MoE."""
+def _is_4proj_attention(mod: nn.Module) -> bool:
+    """Detect standard 4-projection attention modules (global or hybrid SWA) while skipping DeltaNet/MoE/Conv."""
     if isinstance(mod, Photon2AttentionProxy):
         return False
     cls_name = mod.__class__.__name__.lower()
-    if any(skip in cls_name for skip in ("sliding", "deltanet", "mamba", "moe", "conv")):
+    if any(skip in cls_name for skip in ("deltanet", "mamba", "moe", "conv")):
         return False
     return all(
         hasattr(mod, attr) and isinstance(getattr(mod, attr), nn.Linear)
         for attr in ("q_proj", "k_proj", "v_proj", "o_proj")
     )
+
+
+def _is_sliding_window_attention(mod: nn.Module) -> bool:
+    """Detect sliding-window layers (e.g. Gemma 3 5:1 SWA layers) by attribute or class name."""
+    if getattr(mod, "is_sliding", False):
+        return True
+    sw = getattr(mod, "sliding_window", None)
+    if sw is not None and int(sw) > 0:
+        return True
+    return "sliding" in mod.__class__.__name__.lower()
+
+
+def _is_global_4proj_attention(mod: nn.Module) -> bool:
+    """Detect global (non-sliding) 4-projection attention modules."""
+    return _is_4proj_attention(mod) and not _is_sliding_window_attention(mod)
 
 
 def _detect_hf_tuple_output(mod: nn.Module) -> bool:
@@ -575,7 +668,7 @@ def attach_photon2(
     freeze_base: bool = True,
     hf_tuple_output: bool | None = None,
 ) -> Photon2AttachHandle:
-    """Non-destructively wrap all global 4-projection attention layers of a PyTorch model."""
+    """Non-destructively wrap all global and hybrid SWA 4-projection attention layers."""
     if freeze_base:
         for p in model.parameters():
             p.requires_grad_(False)
@@ -584,37 +677,58 @@ def attach_photon2(
     ctx_local = threading.local()
     wrapped_paths: list[tuple[nn.Module, str, nn.Module]] = []
 
-    layer_idx = 0
+    global_idx = 0
+    swa_idx = 0
+    nope_count = 0
+    first_global_proxy: Photon2AttentionProxy | None = None
+
     for parent in list(model.modules()):
         for child_name, child in list(parent.named_children()):
-            if _is_global_4proj_attention(child):
+            if _is_4proj_attention(child):
                 use_tuple = (
                     _detect_hf_tuple_output(child)
                     if hf_tuple_output is None
                     else bool(hf_tuple_output)
                 )
-                proxy = Photon2AttentionProxy(
-                    child,
-                    layer_idx=layer_idx,
-                    ctx_provider=lambda: getattr(ctx_local, "ctx", None),
-                    hf_tuple_output=use_tuple,
-                )
+                is_swa = _is_sliding_window_attention(child)
+                if is_swa:
+                    proxy = Photon2AttentionProxy(
+                        child,
+                        layer_idx=-1,
+                        swa_idx=swa_idx,
+                        ctx_provider=lambda: getattr(ctx_local, "ctx", None),
+                        hf_tuple_output=use_tuple,
+                    )
+                    swa_idx += 1
+                else:
+                    proxy = Photon2AttentionProxy(
+                        child,
+                        layer_idx=global_idx,
+                        swa_idx=-1,
+                        ctx_provider=lambda: getattr(ctx_local, "ctx", None),
+                        hf_tuple_output=use_tuple,
+                    )
+                    if first_global_proxy is None:
+                        first_global_proxy = proxy
+                    if not proxy.use_rope:
+                        nope_count += 1
+                    global_idx += 1
                 setattr(parent, child_name, proxy)
                 wrapped_paths.append((parent, child_name, child))
-                layer_idx += 1
 
-    if not wrapped_paths:
+    if first_global_proxy is None:
         raise ValueError("No global 4-projection attention modules found to wrap.")
 
-    first_proxy: Photon2AttentionProxy = getattr(wrapped_paths[0][0], wrapped_paths[0][1])
     return Photon2AttachHandle(
         model=model,
         wrapped_paths=wrapped_paths,
-        n_layers=len(wrapped_paths),
-        n_kv_heads=first_proxy.n_kv_heads,
-        head_dim=first_proxy.head_dim,
+        n_layers=global_idx,
+        n_kv_heads=first_global_proxy.n_kv_heads,
+        head_dim=first_global_proxy.head_dim,
         weight_fingerprint=fingerprint,
         _ctx_local=ctx_local,
+        n_sliding_layers=swa_idx,
+        n_nope_layers=nope_count,
     )
 
 
@@ -639,6 +753,7 @@ class TorchForwardReport:
     zero_breaker_violations: int
     zero_breaker_checks: int
     confidence_margin: float
+    kva_compacted_tokens: int = 0
 
 
 def _extract_logits(model_out: Any) -> torch.Tensor:
@@ -692,6 +807,7 @@ class TorchDecodeReport:
     zero_breaker_violations: int
     zero_breaker_checks: int
     confidence_margin: float
+    kva_compacted_tokens: int = 0
 
 
 class HFTokenizerAdapter:
@@ -733,6 +849,14 @@ class Photon2TorchEngine:
         self.bg_gate = float(bg_gate)
         self.name = name
         self.tokenizer = tokenizer
+        # Exact O(W) rolling SWA KV boundary checkpoints keyed by (namespace_hash, rolling_hash)
+        # so multi-layer hybrid SWA stacks (e.g. Gemma 3 5:1) preserve exact receptive fields on warm hits.
+        self._swa_windows: dict[int, int] = {
+            getattr(parent, name_attr).swa_idx: int(getattr(parent, name_attr).sliding_window or 0)
+            for parent, name_attr, _ in self.handle.wrapped_paths
+            if getattr(parent, name_attr).is_sliding
+        }
+        self._swa_checkpoints: dict[tuple[str, str], dict[int, tuple[np.ndarray, np.ndarray]]] = {}
 
         expected_heads = self.handle.n_layers * self.handle.n_kv_heads
         if cache.n_kv_heads != expected_heads or cache.head_dim != self.handle.head_dim:
@@ -759,32 +883,42 @@ class Photon2TorchEngine:
                 out = self.model(input_ids)
         return _extract_logits(out)
 
-    def _commit_and_audit(
+    def _extract_captured_blocks(
         self,
         compiled: CompiledPrompt,
         match: RadixMatchResult,
         ctx: _ActiveExecutionContext,
         *,
-        start_tok: int,
+        chunk_start_tok: int,
+    ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Slice complete left-aligned blocks out of `ctx.capture_kv_by_layer`."""
+        extracted: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        if len(ctx.capture_kv_by_layer) != self.handle.n_layers:
+            return extracted
+        k_stacked = np.concatenate(
+            [ctx.capture_kv_by_layer[l][0] for l in range(self.handle.n_layers)], axis=0
+        )
+        v_stacked = np.concatenate(
+            [ctx.capture_kv_by_layer[l][1] for l in range(self.handle.n_layers)], axis=0
+        )
+        for blk in compiled.left_aligned_blocks[match.matched_blocks :]:
+            rel_s = blk.start_token - chunk_start_tok
+            rel_e = blk.end_token - chunk_start_tok
+            if rel_s >= 0 and rel_e <= k_stacked.shape[1]:
+                extracted[blk.block_index] = (
+                    k_stacked[:, rel_s:rel_e, :].copy(),
+                    v_stacked[:, rel_s:rel_e, :].copy(),
+                )
+        return extracted
+
+    def _commit_raw_blocks_and_audit(
+        self,
+        compiled: CompiledPrompt,
+        new_raw_kv: dict[int, tuple[np.ndarray, np.ndarray]],
+        ctx: _ActiveExecutionContext,
+        *,
         audit_breakers: bool,
     ) -> tuple[int, int]:
-        new_raw_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        if len(ctx.capture_kv_by_layer) == self.handle.n_layers:
-            k_stacked = np.concatenate(
-                [ctx.capture_kv_by_layer[l][0] for l in range(self.handle.n_layers)], axis=0
-            )
-            v_stacked = np.concatenate(
-                [ctx.capture_kv_by_layer[l][1] for l in range(self.handle.n_layers)], axis=0
-            )
-            for blk in compiled.left_aligned_blocks[match.matched_blocks :]:
-                rel_s = blk.start_token - start_tok
-                rel_e = blk.end_token - start_tok
-                if rel_s >= 0 and rel_e <= k_stacked.shape[1]:
-                    new_raw_kv[blk.block_index] = (
-                        k_stacked[:, rel_s:rel_e, :].copy(),
-                        v_stacked[:, rel_s:rel_e, :].copy(),
-                    )
-
         if new_raw_kv and compiled.total_tokens >= self.cache.min_prefix_tokens:
             self.cache.commit_prefix(compiled, new_raw_kv)
 
@@ -813,6 +947,248 @@ class Photon2TorchEngine:
                 zb_checks += c_cnt
         return zb_violations, zb_checks
 
+    def _commit_and_audit(
+        self,
+        compiled: CompiledPrompt,
+        match: RadixMatchResult,
+        ctx: _ActiveExecutionContext,
+        *,
+        start_tok: int,
+        audit_breakers: bool,
+    ) -> tuple[int, int]:
+        new_raw_kv = self._extract_captured_blocks(
+            compiled, match, ctx, chunk_start_tok=start_tok
+        )
+        return self._commit_raw_blocks_and_audit(
+            compiled, new_raw_kv, ctx, audit_breakers=audit_breakers
+        )
+
+    def _save_swa_checkpoints(
+        self,
+        compiled: CompiledPrompt,
+        match: RadixMatchResult,
+        ctx: _ActiveExecutionContext,
+        *,
+        chunk_start_tok: int,
+        prior_swa: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Persist exact `[end - (W-1) .. end)` SWA ring snapshots per committed block boundary."""
+        if self.handle.n_sliding_layers == 0 or not ctx.capture_swa_by_layer:
+            return prior_swa or {}
+        updated_tail: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for swa_idx, (k_new, v_new) in ctx.capture_swa_by_layer.items():
+            w = max(1, self._swa_windows.get(swa_idx, 0))
+            if prior_swa and swa_idx in prior_swa:
+                pk, pv = prior_swa[swa_idx]
+                k_cat = np.concatenate([pk, k_new], axis=1)
+                v_cat = np.concatenate([pv, v_new], axis=1)
+                prior_len = pk.shape[1]
+            else:
+                k_cat, v_cat = k_new, v_new
+                prior_len = 0
+            chunk_len = k_new.shape[1]
+            for blk in compiled.left_aligned_blocks[match.matched_blocks :]:
+                rel_end = blk.end_token - chunk_start_tok
+                if 0 < rel_end <= chunk_len:
+                    cat_end = prior_len + rel_end
+                    cat_start = max(0, cat_end - max(1, w - 1))
+                    key = (compiled.namespace_hash, blk.rolling_hash)
+                    entry = self._swa_checkpoints.setdefault(key, {})
+                    entry[swa_idx] = (
+                        k_cat[:, cat_start:cat_end, :].astype(np.float16).copy(),
+                        v_cat[:, cat_start:cat_end, :].astype(np.float16).copy(),
+                    )
+            keep_start = max(0, k_cat.shape[1] - max(1, w - 1))
+            updated_tail[swa_idx] = (
+                k_cat[:, keep_start:, :].copy(),
+                v_cat[:, keep_start:, :].copy(),
+            )
+        # Bound checkpoint map size cleanly
+        while len(self._swa_checkpoints) > 256:
+            self._swa_checkpoints.pop(next(iter(self._swa_checkpoints)))
+        return updated_tail
+
+    def _seed_swa_from_match(
+        self,
+        compiled: CompiledPrompt,
+        match: RadixMatchResult,
+        ctx: _ActiveExecutionContext,
+    ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Restore exact SWA boundary KV state at `match.node` before warm suffix execution."""
+        if self.handle.n_sliding_layers == 0 or match.node is None:
+            return {}
+        ckpt = self._swa_checkpoints.get((compiled.namespace_hash, match.node.rolling_hash))
+        if not ckpt:
+            return {}
+        model_dtype = next(self.model.parameters()).dtype
+        prior_np: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for swa_idx, (k_fp16, v_fp16) in ckpt.items():
+            k_f32 = k_fp16.astype(np.float32)
+            v_f32 = v_fp16.astype(np.float32)
+            prior_np[swa_idx] = (k_f32, v_f32)
+            ctx.swa_kv_by_layer[swa_idx] = (
+                torch.from_numpy(k_f32).unsqueeze(0).to(device=self.device, dtype=model_dtype),
+                torch.from_numpy(v_f32).unsqueeze(0).to(device=self.device, dtype=model_dtype),
+            )
+        ctx.use_swa_kv_cache = True
+        return prior_np
+
+    def _run_prefill(
+        self,
+        compiled: CompiledPrompt,
+        match: RadixMatchResult,
+        scratchpad: QueryScratchpad | None,
+        uncached_tokens: Sequence[int],
+        *,
+        kva_split_ratio: float | None,
+        kva_chunk_size: int,
+        use_active_kv_cache: bool,
+        audit_breakers: bool,
+    ) -> tuple[torch.Tensor, _ActiveExecutionContext, int, int, int]:
+        """Run either standard single-shot prefill or chunked KVA Split Prefill (bounded VRAM)."""
+        start_tok = match.matched_tokens
+        total_uncached = len(uncached_tokens)
+
+        split_rel = 0
+        if (
+            kva_split_ratio is not None
+            and 0.0 < float(kva_split_ratio) < 1.0
+            and total_uncached >= compiled.block_size * 2
+        ):
+            raw_split = int(total_uncached * float(kva_split_ratio))
+            aligned_split = (raw_split // compiled.block_size) * compiled.block_size
+            if compiled.block_size <= aligned_split < total_uncached:
+                split_rel = aligned_split
+
+        if split_rel == 0:
+            input_ids = torch.tensor([list(uncached_tokens)], dtype=torch.long, device=self.device)
+            ctx = _ActiveExecutionContext(
+                scratchpad=scratchpad,
+                position_offset=start_tok,
+                bg_gate=self.bg_gate,
+                rope_layout=self.rope_layout,
+                capture_kv=True,
+                capture_q=audit_breakers,
+                use_active_kv_cache=use_active_kv_cache,
+                use_swa_kv_cache=use_active_kv_cache,
+            )
+            prior_swa = self._seed_swa_from_match(compiled, match, ctx)
+            self.handle.set_context(ctx)
+            logits = self._call_model(input_ids, position_offset=start_tok)
+            self._save_swa_checkpoints(
+                compiled, match, ctx, chunk_start_tok=start_tok, prior_swa=prior_swa
+            )
+            zb_v, zb_c = self._commit_and_audit(
+                compiled, match, ctx, start_tok=start_tok, audit_breakers=audit_breakers
+            )
+            return logits, ctx, zb_v, zb_c, 0
+
+        # Chunked KVA Split Prefill: stream first `split_rel` tokens in bounded chunks,
+        # compacting completed non-sink blocks into Zero-Breaker Semigroup summaries on the fly
+        # while retaining exact raw k8v4 blocks for full Radix Cache commit.
+        from .semigroup import compact_leaf_block, semigroup_merge_many
+
+        chunk_step = max(
+            compiled.block_size,
+            (max(compiled.block_size, int(kva_chunk_size)) // compiled.block_size) * compiled.block_size,
+        )
+        ctx = _ActiveExecutionContext(
+            scratchpad=scratchpad,
+            position_offset=start_tok,
+            bg_gate=self.bg_gate,
+            rope_layout=self.rope_layout,
+            capture_kv=True,
+            capture_q=False,
+            use_active_kv_cache=False,
+            use_swa_kv_cache=True,
+        )
+        self.handle.set_context(ctx)
+        prior_swa = self._seed_swa_from_match(compiled, match, ctx)
+
+        accumulated_raw_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        pending_leaves: list[SemigroupSummary] = []
+        fanout = self.cache.superblock_fanout
+        model_dtype = next(self.model.parameters()).dtype
+        h_kv = self.handle.n_kv_heads
+
+        for c_rel in range(0, split_rel, chunk_step):
+            c_end = min(c_rel + chunk_step, split_rel)
+            chunk_ids = torch.tensor(
+                [list(uncached_tokens[c_rel:c_end])], dtype=torch.long, device=self.device
+            )
+            chunk_abs = start_tok + c_rel
+            ctx.position_offset = chunk_abs
+            ctx.capture_kv_by_layer.clear()
+            ctx.capture_swa_by_layer.clear()
+            self._call_model(chunk_ids, position_offset=chunk_abs)
+            prior_swa = self._save_swa_checkpoints(
+                compiled, match, ctx, chunk_start_tok=chunk_abs, prior_swa=prior_swa
+            )
+
+            chunk_blocks = self._extract_captured_blocks(
+                compiled, match, ctx, chunk_start_tok=chunk_abs
+            )
+            for blk_idx in sorted(chunk_blocks.keys()):
+                kb, vb = chunk_blocks[blk_idx]
+                accumulated_raw_kv[blk_idx] = (kb, vb)
+                if self.rope_layout == RoPELayout.PRE_ROPE:
+                    blk = compiled.left_aligned_blocks[blk_idx]
+                    kb_rot = apply_rope(
+                        kb, np.arange(blk.start_token, blk.end_token, dtype=np.float32)
+                    )
+                else:
+                    kb_rot = kb
+
+                if blk_idx < self.cache.pin_sink_blocks:
+                    # Pin initial attention-sink block uncompressed on device across all chunks
+                    for l in range(self.handle.n_layers):
+                        hs, he = l * h_kv, (l + 1) * h_kv
+                        k_pin = (
+                            torch.from_numpy(kb_rot[hs:he])
+                            .unsqueeze(0)
+                            .to(device=self.device, dtype=model_dtype)
+                        )
+                        v_pin = (
+                            torch.from_numpy(vb[hs:he])
+                            .unsqueeze(0)
+                            .to(device=self.device, dtype=model_dtype)
+                        )
+                        ctx.kva_pinned_kv_by_layer.setdefault(l, []).append((k_pin, v_pin))
+                else:
+                    leaf = compact_leaf_block(kb_rot, vb, block_index=blk_idx)
+                    pending_leaves.append(leaf)
+                    if len(pending_leaves) >= fanout:
+                        ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
+                        pending_leaves.clear()
+
+        if pending_leaves:
+            ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
+            pending_leaves.clear()
+
+        # Final exact tail (e.g. remaining 25% + active query) attends over compacted 75% + pinned sink
+        tail_abs = start_tok + split_rel
+        tail_ids = torch.tensor(
+            [list(uncached_tokens[split_rel:])], dtype=torch.long, device=self.device
+        )
+        ctx.position_offset = tail_abs
+        ctx.capture_kv_by_layer.clear()
+        ctx.capture_swa_by_layer.clear()
+        ctx.capture_q = audit_breakers
+        ctx.use_active_kv_cache = use_active_kv_cache
+        logits = self._call_model(tail_ids, position_offset=tail_abs)
+        self._save_swa_checkpoints(
+            compiled, match, ctx, chunk_start_tok=tail_abs, prior_swa=prior_swa
+        )
+
+        tail_blocks = self._extract_captured_blocks(
+            compiled, match, ctx, chunk_start_tok=tail_abs
+        )
+        accumulated_raw_kv.update(tail_blocks)
+        zb_v, zb_c = self._commit_raw_blocks_and_audit(
+            compiled, accumulated_raw_kv, ctx, audit_breakers=audit_breakers
+        )
+        return logits, ctx, zb_v, zb_c, split_rel
+
     @torch.no_grad()
     def forward_compiled(
         self,
@@ -820,6 +1196,8 @@ class Photon2TorchEngine:
         *,
         top_k_evidence: int = 6,
         audit_breakers: bool = True,
+        kva_split_ratio: float | None = None,
+        kva_chunk_size: int = 256,
     ) -> TorchForwardReport:
         """Run one real frozen-model prefill/forward pass backed by the 3-Tier Radix Cache."""
         _sync_device(self.device)
@@ -827,30 +1205,24 @@ class Photon2TorchEngine:
         match: RadixMatchResult = self.cache.match_prefix(compiled)
         start_tok = match.matched_tokens
         uncached_tokens = compiled.all_tokens[start_tok:]
-        input_ids = torch.tensor([list(uncached_tokens)], dtype=torch.long, device=self.device)
 
         scratchpad: QueryScratchpad | None = None
         if match.node is not None:
             scratchpad = self.cache.fork_query(match, compiled, top_k_evidence=top_k_evidence)
 
-        ctx = _ActiveExecutionContext(
-            scratchpad=scratchpad,
-            position_offset=start_tok,
-            bg_gate=self.bg_gate,
-            rope_layout=self.rope_layout,
-            capture_kv=True,
-            capture_q=audit_breakers,
-            use_active_kv_cache=False,
-        )
-        self.handle.set_context(ctx)
         try:
-            logits = self._call_model(input_ids, position_offset=start_tok)
+            logits, ctx, zb_violations, zb_checks, kva_compacted = self._run_prefill(
+                compiled,
+                match,
+                scratchpad,
+                uncached_tokens,
+                kva_split_ratio=kva_split_ratio,
+                kva_chunk_size=kva_chunk_size,
+                use_active_kv_cache=False,
+                audit_breakers=audit_breakers,
+            )
         finally:
             self.handle.set_context(None)
-
-        zb_violations, zb_checks = self._commit_and_audit(
-            compiled, match, ctx, start_tok=start_tok, audit_breakers=audit_breakers
-        )
 
         last_probs = F.softmax(logits[0, -1].float(), dim=-1)
         top2 = torch.topk(last_probs, k=min(2, last_probs.shape[-1])).values
@@ -860,6 +1232,8 @@ class Photon2TorchEngine:
         promoted = scratchpad.promoted_block_indices if scratchpad is not None else ()
         if scratchpad is not None:
             scratchpad.release()
+        ctx.swa_kv_by_layer.clear()
+        ctx.kva_pinned_kv_by_layer.clear()
 
         _sync_device(self.device)
         ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -885,6 +1259,7 @@ class Photon2TorchEngine:
             zero_breaker_violations=zb_violations,
             zero_breaker_checks=zb_checks,
             confidence_margin=confidence,
+            kva_compacted_tokens=kva_compacted,
         )
 
     @torch.no_grad()
@@ -899,10 +1274,13 @@ class Photon2TorchEngine:
         top_k_evidence: int = 6,
         audit_breakers: bool = True,
         seed: int | None = None,
+        kva_split_ratio: float | None = None,
+        kva_chunk_size: int = 256,
     ) -> TorchDecodeReport:
         """True O(1)-per-step autoregressive KV decode over a Fork-on-Query scratchpad.
 
-        Step 0 prefills ONLY the uncached suffix `[match.matched_tokens .. L)` and populates
+        Step 0 prefills ONLY the uncached suffix `[match.matched_tokens .. L)` (optionally
+        via bounded-VRAM KVA Split Prefill when `kva_split_ratio` is set) and populates
         `active_kv_by_layer`. Each subsequent step `1 .. max_new_tokens - 1` projects ONLY
         1 token (`shape=(1, 1)`), appends its K/V to `active_kv_by_layer`, and attends jointly
         to compressed Semigroup background + promoted `k8v4` raw blocks + active tail.
@@ -919,37 +1297,33 @@ class Photon2TorchEngine:
         match: RadixMatchResult = self.cache.match_prefix(compiled)
         start_tok = match.matched_tokens
         uncached_tokens = compiled.all_tokens[start_tok:]
-        prefill_ids = torch.tensor([list(uncached_tokens)], dtype=torch.long, device=self.device)
 
         scratchpad: QueryScratchpad | None = None
         if match.node is not None:
             scratchpad = self.cache.fork_query(match, compiled, top_k_evidence=top_k_evidence)
-
-        ctx = _ActiveExecutionContext(
-            scratchpad=scratchpad,
-            position_offset=start_tok,
-            bg_gate=self.bg_gate,
-            rope_layout=self.rope_layout,
-            capture_kv=True,
-            capture_q=audit_breakers,
-            use_active_kv_cache=True,
-        )
 
         generated: list[int] = []
         zb_violations = 0
         zb_checks = 0
         confidence = 0.5
         ttft_ms = 0.0
+        kva_compacted = 0
+        ctx: _ActiveExecutionContext | None = None
 
-        self.handle.set_context(ctx)
         try:
-            # Step 0: prefill uncached suffix and seed active_kv_by_layer
-            logits = self._call_model(prefill_ids, position_offset=start_tok)
+            # Step 0: prefill uncached suffix (standard or KVA Split) and seed active_kv_by_layer
+            logits, ctx, zb_violations, zb_checks, kva_compacted = self._run_prefill(
+                compiled,
+                match,
+                scratchpad,
+                uncached_tokens,
+                kva_split_ratio=kva_split_ratio,
+                kva_chunk_size=kva_chunk_size,
+                use_active_kv_cache=True,
+                audit_breakers=audit_breakers,
+            )
             _sync_device(self.device)
             ttft_ms = (time.perf_counter() - t0) * 1000.0
-            zb_violations, zb_checks = self._commit_and_audit(
-                compiled, match, ctx, start_tok=start_tok, audit_breakers=audit_breakers
-            )
 
             last_logits = logits[0, -1]
             first_probs = F.softmax(last_logits.float(), dim=-1)
@@ -976,7 +1350,10 @@ class Photon2TorchEngine:
                 next_pos += 1
         finally:
             self.handle.set_context(None)
-            ctx.active_kv_by_layer.clear()
+            if ctx is not None:
+                ctx.active_kv_by_layer.clear()
+                ctx.swa_kv_by_layer.clear()
+                ctx.kva_pinned_kv_by_layer.clear()
             promoted = scratchpad.promoted_block_indices if scratchpad is not None else ()
             if scratchpad is not None:
                 scratchpad.release()
@@ -998,7 +1375,8 @@ class Photon2TorchEngine:
             baseline_cost_usd=0.0,
             backend_name=self.name,
         )
-        q_per_layer = ctx.total_q_tokens_projected // max(1, self.handle.n_layers)
+        total_wrapped = max(1, self.handle.n_layers + self.handle.n_sliding_layers)
+        q_per_layer = (ctx.total_q_tokens_projected if ctx is not None else 0) // total_wrapped
         return TorchDecodeReport(
             generated_token_ids=tuple(generated),
             decoded_text=decoded_text,
@@ -1010,6 +1388,7 @@ class Photon2TorchEngine:
             zero_breaker_violations=zb_violations,
             zero_breaker_checks=zb_checks,
             confidence_margin=confidence,
+            kva_compacted_tokens=kva_compacted,
         )
 
     def generate(

@@ -18,8 +18,8 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 
 ### What ships today vs. roadmap
 
-- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe `k8v4`, Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with 64-bit Byte-Engram 2-hop retrieval, frozen PyTorch/HuggingFace attention hook (Llama, Qwen2.5, Qwen3 QK-norm, Apple MPS & CPU), portable C11 shared library + ABI header, Hybrid Router, drop-in HTTP/SSE gateway, and live telemetry dashboard.
-- **Specified in `SPEC.md` / roadmap:** Upstream `llama.cpp`/GGML consumer plug-in implementing [`include/photon2_cache_abi.h`](include/photon2_cache_abi.h), KVA 75% split prefill, and native DeltaNet recurrent state hooks.
+- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe `k8v4`, Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with 64-bit Byte-Engram 2-hop retrieval, **KVA 75% Split Prefill** (bounded-VRAM chunked cold prefill), frozen PyTorch/HuggingFace attention hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE** on Apple MPS, CUDA, & CPU), portable C11 shared library + standalone **C++17 `llama.cpp`/GGML ABI bridge** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
+- **Remaining roadmap:** Wiring [`cpp/photon2_ggml_adapter.cpp`](cpp/photon2_ggml_adapter.cpp) directly into an upstream `llama.cpp` branch, native DeltaNet recurrent state hooks, and cutting the first `v0.1.0` PyPI wheel release.
 
 ## Who it's for
 
@@ -34,7 +34,7 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 # Optional: compile the portable C11 kernels (2.4x–7.4x faster than NumPy)
 python3 scripts/build_native.py
 
-# Run the test suite (43 tests: Python, NumPy, PyTorch, C11 parity, HTTP/SSE gateway)
+# Run the test suite (46 tests: Python, NumPy, PyTorch, Gemma3/SmolLM3/Qwen3, KVA 75%, C11, HTTP/SSE)
 PYTHONPATH=src pytest -q
 
 # Run the 3-suite evaluation harness and microbenchmarks
@@ -76,9 +76,15 @@ All weights stayed 100% frozen and SHA-256 bit-identical after `detach_photon2()
 
 On `Qwen2.5-0.5B-Instruct` (MPS), Fork-on-Query (`k=4`) cuts KL divergence **310×** compared to compressed-only (`11.06 → 0.0357`), recovers `3/3` exact needles with `100%` Top-1 and `100%` greedy token agreement, and runs **5.0× faster** than Full-KV. On `Qwen3-0.6B` (MPS), full `k8v4` restore matches unmodified `bfloat16` Full-KV at `cos = 0.99959` and `KL < 5e-5`.
 
+For **cold prefills**, streaming **KVA 75% Split Prefill** (`kva_split_ratio=0.75, kva_chunk_size=512`) on `Qwen2.5-0.5B-Instruct` (`2,807` tokens, Apple MPS) cuts cold TTFT by **27.7%** (`7,688.3 ms → 5,557.0 ms`, `KL = 0.0179`, `0 / 3,072` Zero-Breaker violations) while committing 100% of raw `k8v4` blocks so Turn 2 drops to **`833.3 ms`** (**`9.2×` faster**).
+
+![Multi-Model Apple M1 Validation, MLX Proxy & KVA 75% Split Prefill](docs/assets/benchmark-multimodel.svg)
+
 ![Real Pretrained HF Validation — SmolLM2-135M-Instruct](docs/assets/benchmark-smollm2.svg)
 
-Reproduce any of these locally:
+Reproduce locally or run the full **`8K → 128K`** GPU suite (`Gemma 3`, `SmolLM3`, `Qwen3-4B`, `Qwen2.5-7B`) on Google Colab:
+
+- **Google Colab (T4 / L4 / A100):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)
 
 ```bash
 PYTHONPATH=src python3 scripts/eval_pretrained_hf.py --model Qwen/Qwen2.5-0.5B-Instruct --device mps
@@ -112,6 +118,8 @@ Using the same append-only 4-zone prefix layout across local and cloud turns (`p
 | [`SPEC.md`](SPEC.md) | Formal IPC-PHOTON v1 open specification |
 | [`include/photon2_cache_abi.h`](include/photon2_cache_abi.h) | Portable C11 ABI for `llama.cpp` / GGML / Rust backends |
 | [`csrc/photon2_core.c`](csrc/photon2_core.c) | Zero-dependency C11 kernels (`k8v4`, Pre-RoPE, Zero-Breaker Semigroup, 64-bit hash) |
+| [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML ABI adapter, CMake build, and standalone C++ tests |
+| [`notebooks/photon2_colab_32k_eval.ipynb`](notebooks/photon2_colab_32k_eval.ipynb) | Turnkey Google Colab T4/L4/A100 notebook (`Gemma 3`, `SmolLM3`, `Qwen3`, `8K–128K` scaling) |
 | [`src/photon2/prefix_compiler.py`](src/photon2/prefix_compiler.py) | 4-Zone Prefix Compiler (`canonical` + `chatml`), Cache-Bust Auditor, Append-Only Ledger |
 | [`src/photon2/byte_engram.py`](src/photon2/byte_engram.py) | O(1)-forkable 64-bit UTF-8 Byte-Engram Index (2-hop bridge, proximity synergy, rescue) |
 | [`src/photon2/k8v4.py`](src/photon2/k8v4.py) | Asymmetric INT8-Key / Packed-INT4-Value codec, Pre-RoPE rotation, AES-256-GCM NVMe store |

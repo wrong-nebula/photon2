@@ -15,10 +15,10 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -34,6 +34,38 @@ jobs:
 
       - name: Build portable C11 shared library
         run: python scripts/build_native.py
+
+      - name: Build and run C++17 llama.cpp/GGML ABI adapter tests
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            CC=gcc
+            CXX=g++
+            LINK_MATH="-lm"
+          else
+            CC=clang
+            CXX=clang++
+            LINK_MATH=""
+          fi
+          "$CC" -std=c11 -O3 -Wall -Wextra -Werror -Iinclude \
+            -Dp2_cache_open=p2_core_stub_cache_open \
+            -Dp2_cache_close=p2_core_stub_cache_close \
+            -Dp2_radix_match=p2_core_stub_radix_match \
+            -Dp2_scratchpad_fork=p2_core_stub_scratchpad_fork \
+            -Dp2_scratchpad_promote_k8v4=p2_core_stub_scratchpad_promote_k8v4 \
+            -Dp2_scratchpad_release=p2_core_stub_scratchpad_release \
+            -c csrc/photon2_core.c -o /tmp/photon2_core.o
+          "$CXX" -std=c++17 -O3 -Wall -Wextra -Werror -pthread -Iinclude -Icpp \
+            cpp/photon2_ggml_adapter.cpp cpp/test_ggml_adapter.cpp /tmp/photon2_core.o \
+            $LINK_MATH -o /tmp/test_ggml_adapter
+          /tmp/test_ggml_adapter
+          rm -f /tmp/photon2_core.o /tmp/test_ggml_adapter
+
+      - name: Verify CMake build and CTest for libphoton2_ggml
+        run: |
+          cmake -S cpp -B /tmp/photon2-cmake-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/photon2-cmake-build --parallel
+          ctest --test-dir /tmp/photon2-cmake-build --output-on-failure
+          rm -rf /tmp/photon2-cmake-build
 
       - name: Run full test suite
         run: pytest -v

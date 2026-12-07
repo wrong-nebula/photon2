@@ -1,0 +1,137 @@
+name: Build & Publish Wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build source distribution
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --outdir dist
+
+      - name: Verify sdist metadata with twine
+        run: twine check --strict dist/*
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon2-sdist
+          path: dist/*.tar.gz
+
+  build-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            platform_tag: manylinux_2_28_x86_64
+            lib_ext: .so
+          - os: macos-latest
+            arch: arm64
+            platform_tag: macosx_14_0_arm64
+            lib_ext: .dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build wheel twine pytest
+
+      - name: Compile portable C11 _libphoton2 shared library
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            docker run --rm -v "$PWD:/io" -w /io quay.io/pypa/manylinux_2_28_x86_64 \
+              /opt/python/cp312-cp312/bin/python scripts/build_native.py
+          else
+            python scripts/build_native.py
+          fi
+          test -f "src/photon2/_libphoton2${{ matrix.lib_ext }}"
+
+      - name: Build platform wheel with bundled native library
+        run: |
+          python -m build --wheel --outdir dist
+          wheel tags --remove \
+            --python-tag=py3 \
+            --abi-tag=none \
+            --platform-tag="${{ matrix.platform_tag }}" \
+            dist/*.whl
+
+      - name: Verify bundled _libphoton2 and installability
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          native = [n for n in names if "_libphoton2" in n]
+          assert native, f"Missing _libphoton2 in wheel: {names}"
+          print("Verified native library in wheel:", wheels[0], "->", native)
+          PY
+          twine check --strict dist/*.whl
+          python -m venv /tmp/wheel-verify
+          /tmp/wheel-verify/bin/pip install --upgrade pip
+          /tmp/wheel-verify/bin/pip install dist/*.whl pytest
+          (
+            cd /tmp/wheel-verify
+            /tmp/wheel-verify/bin/python -c "import photon2, photon2.native as n; assert 'site-packages' in photon2.__file__; assert n.native_available(), 'native library not loaded'"
+            /tmp/wheel-verify/bin/pytest -c /dev/null "$GITHUB_WORKSPACE/tests" -q
+          )
+          rm -rf /tmp/wheel-verify
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon2-wheel-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.whl
+
+  publish-pypi:
+    needs: [build-sdist, build-wheels]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/photon2
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all built distributions
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Final twine check across all artifacts
+        run: |
+          python -m pip install --upgrade twine
+          ls -lh dist/
+          twine check --strict dist/*
+
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

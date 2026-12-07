@@ -14,6 +14,7 @@ Outputs (under docs/assets/):
   2. benchmark-smollm2.svg    — Frozen SmolLM2-135M-Instruct HF validation
   3. benchmark-hybrid-c11.svg — Cloud arbitrage & portable C11 kernel speedups
   4. gateway-tui.svg          — Unified HTTP gateway & live telemetry TUI
+  5. benchmark-multimodel.svg — Multi-model Apple M1 validation + MLX 3B + KVA 75%
 
 Usage:
   python3 scripts/generate_readme_visuals.py
@@ -1129,6 +1130,191 @@ def build_gateway_tui_svg() -> TuiCanvas:
 
 
 # ---------------------------------------------------------------------------
+# Visual 5: docs/assets/benchmark-multimodel.svg
+# ---------------------------------------------------------------------------
+
+def build_benchmark_multimodel_svg() -> TuiCanvas:
+    c = TuiCanvas(
+        cols=COLS,
+        rows=19,
+        title="photon2 — Multi-Model Apple M1 Validation, MLX 3B Proxy & KVA 75% Split Prefill",
+        desc=(
+            "Multi-model real pretrained validation on Apple M1 (Qwen2.5-0.5B MPS, "
+            "Qwen3-0.6B MPS, SmolLM2-135M CPU), Path-B MLX-LM 3B Metal Proxy caching, "
+            "and KVA 75% split cold prefill speedup."
+        ),
+    )
+
+    # ── Top Box: Multi-Model Real Validation Table (rows 0..7) ──────────────
+    c.box(
+        0, 0, 111, 7,
+        border=BORDER_ACCENT,
+        fill=SURFACE_ALT,
+        tag="[MULTI-MODEL]",
+        tag_color=GREEN,
+        title="Apple M1 Real Validation",
+        right_label="bfloat16 · AES k8v4 · 0 Weight Drift",
+        right_color=MUTED,
+        title_size=12.5,
+    )
+    c.fill_box(0, 0, 111, 2, fill=SURFACE)
+    c.divider(0, 111, 2, color=BORDER_ACCENT)
+
+    headers = [
+        (2, "Model", "left"),
+        (20, "Arm", "left"),
+        (34.0, "BlkRec", "right"),
+        (42.0, "Cos", "right"),
+        (59.8, "KL (vs comp)", "right"),
+        (68.5, "Top-1", "right"),
+        (80.5, "Needles", "right"),
+        (98.8, "Warm TTFT", "right"),
+        (110.0, "Zero-Brk", "right"),
+    ]
+    for col_x, label, align in headers:
+        c.text(col_x, 1, label, color=MUTED, bold=True, align=align, size=11.5)
+
+    # Highlight winning Qwen2.5-0.5B fork_k4 row cleanly below divider (row 3)
+    c.fill_box(0, 2.0, 111, 3.5, fill=SURFACE_HI, opacity=0.95)
+
+    rows_data = [
+        (
+            "Qwen2.5-0.5B (MPS)", GREEN, True,
+            "fork_k4", GREEN, True,
+            "1.00", "0.9913",
+            "0.0357", GREEN, "(vs 11.06)",
+            "1.00",
+            "3/3", GREEN, True,
+            "598 ms", GREEN, "5.0x", GREEN,
+            "0/12,288",
+        ),
+        (
+            "Qwen3-0.6B (MPS)", BRIGHT, True,
+            "fork_k8", TEXT, False,
+            "1.00", "0.9991",
+            "0.0000", GREEN, "(vs 4.38)",
+            "1.00",
+            "2/3 (>1/3)", GREEN, False,
+            "1,380 ms", TEXT, "2.7x", BRIGHT,
+            "0/57,344",
+        ),
+        (
+            "Qwen3-0.6B (MPS)", TEXT, False,
+            "all_k8v4", SOFT, False,
+            "1.00", "0.9996",
+            "0.0000", GREEN, "",
+            "1.00",
+            "GenAgr 1.00", BRIGHT, False,
+            "2,319 ms", SOFT, "1.6x", SOFT,
+            "0/57,344",
+        ),
+        (
+            "SmolLM2-135M (CPU)", BRIGHT, False,
+            "fork_k4", TEXT, False,
+            "1.00", "0.9983",
+            "0.4943", TEXT, "(k8: 0.0666)",
+            "1.00",
+            "2/3", TEXT, False,
+            "892 ms", GREEN, "16.0x", GREEN,
+            "0/23,040",
+        ),
+    ]
+
+    for idx, rdata in enumerate(rows_data):
+        r = 3 + idx
+        (
+            model, m_col, m_bold,
+            arm, a_col, a_bold,
+            blk, cos,
+            kl, kl_col, kl_note,
+            top1,
+            needles, n_col, n_bold,
+            warm_ms, ms_col, mult, mult_col,
+            zb,
+        ) = rdata
+        c.text(2, r, model, color=m_col, bold=m_bold, size=11.5)
+        c.text(20, r, arm, color=a_col, bold=a_bold, size=11.5)
+        c.text(34.0, r, blk, color=GREEN, bold=m_bold, align="right", size=11.5)
+        c.text(42.0, r, cos, color=BRIGHT if m_bold else TEXT, bold=m_bold, align="right", size=11.5)
+        c.text(50.5, r, kl, color=kl_col, bold=(kl_col == GREEN), align="right", size=11.5)
+        if kl_note:
+            c.text(51.3, r, kl_note, color=MUTED, size=10.5)
+        c.text(68.5, r, top1, color=GREEN, bold=m_bold, align="right", size=11.5)
+        c.text(80.5, r, needles, color=n_col, bold=n_bold, align="right", size=11.0)
+        c.text(92.0, r, warm_ms, color=ms_col, bold=(ms_col == GREEN), align="right", size=11.5)
+        c.text(98.8, r, mult, color=mult_col, bold=(mult_col == GREEN), align="right", size=11.5)
+        c.text(110.0, r, zb, color=GREEN, align="right", size=11.5)
+
+    # ── Bottom-Left Pane: MLX-LM 3B Metal Proxy (cols 0..54, rows 9..18) ───
+    c.box(
+        0, 9, 54, 18,
+        border=BORDER,
+        fill=SURFACE_ALT,
+        tag="[PATH B]",
+        tag_color=GREEN,
+        title="MLX-LM 3B Metal Proxy",
+        right_label="0 MB dl",
+        right_color=MUTED,
+        title_size=12.5,
+    )
+
+    c.glyph(2, 11, "tri", GREEN)
+    c.text(4, 11, "Qwen2.5-Coder-3B-4bit", color=BRIGHT, bold=True, size=11.5)
+    c.text(53, 11, "mlx_lm.server", color=MUTED, align="right", size=11.0)
+
+    mlx_bars = [
+        ("Turn 1 cold", 5846 / 5846, DIM,   "5,846 ms", "0.0%",  MUTED,  MUTED, False),
+        ("Turn 2 warm",  557 / 5846, TEXT,  "  557 ms", "98.4%", BRIGHT, GREEN, False),
+        ("Turn 3 warm",  388 / 5846, GREEN, "  388 ms", "98.8%", GREEN,  GREEN, True),
+    ]
+    for i, (label, ratio, bar_col, ms_str, hit_str, ms_col, hit_col, is_win) in enumerate(mlx_bars):
+        r = 12 + i
+        c.text(2, r, label, color=BRIGHT if is_win else (TEXT if bar_col == TEXT else MUTED), bold=is_win, size=11.5)
+        c.bar(14, r, 19, ratio, bar_col)
+        c.text(44.5, r, ms_str, color=ms_col, bold=is_win, align="right", size=11.5)
+        c.text(53.0, r, hit_str, color=hit_col, bold=(hit_col == GREEN), align="right", size=11.5)
+
+    c.hline(1, 53, 16, color=BORDER)
+    c.glyph(2, 17, "check", GREEN)
+    c.text(4, 17, "98.6% mean cache hit · 12.4x faster on Metal", color=MUTED, size=11.5)
+
+    # ── Bottom-Right Pane: KVA 75% Split Cold Prefill (cols 57..111, 9..18) ─
+    c.box(
+        57, 9, 111, 18,
+        border=BORDER,
+        fill=SURFACE_ALT,
+        tag="[KVA 75%]",
+        tag_color=GREEN,
+        title="Split Cold Prefill",
+        right_label="2,807 tok",
+        right_color=MUTED,
+        title_size=12.5,
+    )
+
+    c.glyph(59, 11, "tri", GREEN)
+    c.text(61, 11, "Qwen2.5-0.5B-Instruct", color=BRIGHT, bold=True, size=11.5)
+    c.text(110, 11, "Apple MPS", color=MUTED, align="right", size=11.0)
+
+    kva_bars = [
+        ("Full cold",  7688 / 7688, DIM,   "7,688 ms", "1.0x",          SOFT,   MUTED, False),
+        ("KVA75 cold", 5557 / 7688, TEXT,  "5,557 ms", "1.38x (-27.7%)", BRIGHT, GREEN, False),
+        ("Turn2 warm",  833 / 7688, GREEN, "  833 ms", "9.2x (93.5%)",   GREEN,  GREEN, True),
+    ]
+    for i, (label, ratio, bar_col, ms_str, note_str, ms_col, note_col, is_win) in enumerate(kva_bars):
+        r = 12 + i
+        c.text(59, r, label, color=BRIGHT if is_win else (TEXT if bar_col == TEXT else MUTED), bold=is_win, size=11.5)
+        c.bar(70, r, 15, ratio, bar_col)
+        c.text(94.5, r, ms_str, color=ms_col, bold=is_win, align="right", size=11.5)
+        c.text(110.0, r, note_str, color=note_col, bold=(note_col == GREEN), align="right", size=11.0)
+
+    c.hline(58, 110, 16, color=BORDER)
+    c.glyph(59, 17, "check", GREEN)
+    c.text(61, 17, "2,048 tok compacted · KL 0.0179 · 0/3,072 ZB", color=MUTED, size=11.5)
+
+    return c
+
+
+# ---------------------------------------------------------------------------
 # Validation & Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1159,6 +1345,7 @@ def main() -> int:
         ("benchmark-smollm2.svg", build_benchmark_smollm2_svg),
         ("benchmark-hybrid-c11.svg", build_benchmark_hybrid_c11_svg),
         ("gateway-tui.svg", build_gateway_tui_svg),
+        ("benchmark-multimodel.svg", build_benchmark_multimodel_svg),
     ]
 
     for filename, builder in builders:

@@ -433,3 +433,316 @@ def test_qwen3_style_qk_norm_and_nonsquare_o_proj_parity(tmp_path: Path) -> None
     assert warm_kl < 0.02
     assert int(torch.argmax(ref_logits)) == int(torch.argmax(warm_logits))
     engine.detach()
+
+
+def test_hybrid_swa_custom_scaling_and_nope_mock_parity(tmp_path: Path) -> None:
+    """Verify hybrid SWA + custom scaling (Gemma3-style) and per-layer NoPE (SmolLM3-style) without HF deps."""
+    from photon2.torch_engine import _apply_hf_position_embeddings, compute_photon_sdpa
+
+    class _MockHybridAttn(nn.Module):
+        _photon2_returns_tuple = True
+
+        def __init__(
+            self,
+            *,
+            hidden_size: int = 32,
+            n_heads: int = 2,
+            n_kv_heads: int = 1,
+            head_dim: int = 16,
+            is_sliding: bool = False,
+            sliding_window: int | None = None,
+            scaling: float = 0.125,
+            use_rope: int = 1,
+        ) -> None:
+            super().__init__()
+            self.head_dim = head_dim
+            self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.is_sliding = is_sliding
+            self.sliding_window = sliding_window
+            self.scaling = scaling
+            self.use_rope = use_rope
+            self.q_proj = nn.Linear(hidden_size, n_heads * head_dim, bias=False)
+            self.k_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+            self.v_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+            self.o_proj = nn.Linear(n_heads * head_dim, hidden_size, bias=False)
+            self.q_norm = nn.RMSNorm(head_dim, eps=1e-6)
+            self.k_norm = nn.RMSNorm(head_dim, eps=1e-6)
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        ) -> tuple[torch.Tensor, None]:
+            bsz, seq_len, _ = hidden_states.shape
+            q = self.q_norm(self.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim)).transpose(1, 2)
+            k = self.k_norm(self.k_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            if self.use_rope:
+                q, k = _apply_hf_position_embeddings(q, k, position_embeddings)
+            out, _ = compute_photon_sdpa(
+                q,
+                k_active=k,
+                v_active=v,
+                n_kv_heads=self.n_kv_heads,
+                causal_active=True,
+                attn_scale=self.scaling,
+                sliding_window=self.sliding_window,
+            )
+            merged = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_heads * self.head_dim)
+            return self.o_proj(merged), None
+
+    class _MockHybridModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(256, 32)
+            self.layers = nn.ModuleList(
+                [
+                    _MockHybridAttn(is_sliding=True, sliding_window=12, scaling=0.125, use_rope=1),
+                    _MockHybridAttn(is_sliding=False, sliding_window=None, scaling=0.125, use_rope=1),
+                    _MockHybridAttn(is_sliding=False, sliding_window=None, scaling=0.125, use_rope=0),
+                ]
+            )
+            self.lm_head = nn.Linear(32, 256, bias=False)
+
+        def _rotary(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 16, 2, dtype=torch.float32) / 16))
+            freqs = torch.einsum("bt,d->btd", position_ids.float(), inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return torch.cos(emb), torch.sin(emb)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            position_ids: torch.Tensor | None = None,
+            use_cache: bool = False,
+        ) -> SimpleNamespace:
+            if position_ids is None:
+                position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+            pos_emb = self._rotary(position_ids)
+            x = self.embed(input_ids % 256)
+            for layer in self.layers:
+                out, _ = layer(x, position_embeddings=pos_emb)
+                x = x + out
+            return SimpleNamespace(logits=self.lm_head(x))
+
+    torch.manual_seed(123)
+    model = _MockHybridModel()
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=16)
+    doc = DocumentRef("hyb_doc", " ".join(f"item_{i}_{i % 7}" for i in range(90)))
+    compiled = compiler.compile(
+        config=ModelConfig(model="mock-hybrid"),
+        system_instruction="Be exact.",
+        user_query="item_10_3",
+        documents=[doc],
+    )
+    full_ids = torch.tensor([list(compiled.all_tokens)], dtype=torch.long)
+    with torch.no_grad():
+        ref_logits = model(full_ids).logits[0, -1].float()
+
+    # Only 2 global layers consume Radix Cache slots (1 SWA layer uses O(W) ring buffer only!)
+    cache = ImplicitRadixCache(
+        n_kv_heads=2 * 1,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=16,
+        ssd_cache_dir=tmp_path / "hyb_ssd",
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+    assert engine.handle.n_layers == 2
+    assert engine.handle.n_sliding_layers == 1
+    assert engine.handle.n_nope_layers == 1
+
+    cold = engine.forward_compiled(compiled, top_k_evidence=64)
+    cold_cos = float(F.cosine_similarity(ref_logits.unsqueeze(0), cold.logits[0, -1].float().unsqueeze(0)).item())
+    assert cold_cos >= 0.99999
+
+    warm = engine.forward_compiled(compiled, top_k_evidence=64)
+    warm_cos = float(F.cosine_similarity(ref_logits.unsqueeze(0), warm.logits[0, -1].float().unsqueeze(0)).item())
+    assert warm_cos >= 0.995
+    assert int(torch.argmax(ref_logits)) == int(torch.argmax(warm.logits[0, -1].float()))
+    engine.detach()
+
+
+def test_kva_75pct_split_prefill_commits_full_k8v4_and_enables_warm_fork(tmp_path: Path) -> None:
+    """Verify KVA 75% chunked split prefill bounds active attention, commits 100% k8v4, and decodes cleanly."""
+    torch.manual_seed(55)
+    model = MiniFrozenTransformer(
+        vocab_size=1024, d_model=64, n_layers=2, n_heads=4, n_kv_heads=2, rope_layout=RoPELayout.POST_ROPE
+    )
+    model.eval()
+
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=32)
+    doc = DocumentRef(
+        "kva_doc",
+        " ".join(f"rec_{i}" for i in range(60))
+        + " VAULT_CIPHER_ZETA99 "
+        + " ".join(f"tail_{i}" for i in range(120)),
+    )
+    compiled = compiler.compile(
+        config=ModelConfig(model="mini-kva"),
+        system_instruction="Recall accurately.",
+        user_query="What is VAULT_CIPHER_ZETA99?",
+        documents=[doc],
+    )
+    full_ids = torch.tensor([list(compiled.all_tokens)], dtype=torch.long)
+    with torch.no_grad():
+        ref_logits = model(full_ids)[0, -1].float()
+
+    cache = ImplicitRadixCache(
+        n_kv_heads=2 * 2,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=32,
+        ssd_cache_dir=tmp_path / "kva_ssd",
+        encrypt_ssd=True,
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+
+    # Cold pass using KVA 75% Split Prefill (chunks of 64 tokens)
+    cold_kva = engine.forward_compiled(
+        compiled, top_k_evidence=4, audit_breakers=True, kva_split_ratio=0.75, kva_chunk_size=64
+    )
+    assert cold_kva.kva_compacted_tokens >= int(compiled.total_tokens * 0.6)
+    assert cold_kva.zero_breaker_violations == 0
+    assert cold_kva.zero_breaker_checks > 0
+
+    # Turn 2 warm pass must hit the Radix Cache committed during KVA split prefill and recover exact logits!
+    warm = engine.forward_compiled(compiled, top_k_evidence=64, audit_breakers=False)
+    assert warm.telemetry.cache_tier == CacheTier.VRAM
+    assert warm.tokens_skipped_via_cache >= compiled.total_tokens - 64
+    warm_cos = float(F.cosine_similarity(ref_logits.unsqueeze(0), warm.logits[0, -1].float().unsqueeze(0)).item())
+    assert warm_cos >= 0.999
+
+    # KVA split prefill also works seamlessly inside O(1) autoregressive `generate_tokens()`
+    cache2 = ImplicitRadixCache(
+        n_kv_heads=2 * 2,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=32,
+        ssd_cache_dir=tmp_path / "kva_gen_ssd",
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine.detach()
+    engine2 = Photon2TorchEngine(model, cache2, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+    dec = engine2.generate_tokens(
+        compiled, max_new_tokens=5, temperature=0.0, kva_split_ratio=0.75, kva_chunk_size=64
+    )
+    assert dec.kva_compacted_tokens >= int(compiled.total_tokens * 0.6)
+    assert dec.decode_steps == 5
+    assert dec.total_q_tokens_projected_per_layer == dec.prefill_tokens_computed + 4
+    engine2.detach()
+
+
+def test_transformers_gemma3_and_smollm3_real_module_parity(tmp_path: Path) -> None:
+    """Verify exact cold/warm parity on real HF `Gemma3ForCausalLM` (5:1 SWA) & `SmolLM3ForCausalLM` (NoPE)."""
+    pytest.importorskip("transformers")
+    from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+    from transformers.models.gemma3.modeling_gemma3 import Gemma3ForCausalLM
+    from transformers.models.smollm3.configuration_smollm3 import SmolLM3Config
+    from transformers.models.smollm3.modeling_smollm3 import SmolLM3ForCausalLM
+
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=48, trailing_window=24)
+    doc = DocumentRef("hf_real", " ".join(f"entry_{i}" for i in range(60)))
+    compiled = compiler.compile(
+        config=ModelConfig(model="real-hf-hybrid"),
+        system_instruction="Be brief.",
+        user_query="entry_12",
+        documents=[doc],
+    )
+    ids = torch.tensor([[t % 512 for t in compiled.all_tokens]], dtype=torch.long)
+    # Build a matching compiled prompt whose tokens stay inside vocab_size=512
+    from dataclasses import replace
+
+    mod_tokens = tuple(t % 512 for t in compiled.all_tokens)
+    mod_blocks = tuple(
+        replace(b, token_ids=tuple(t % 512 for t in b.token_ids)) for b in compiled.left_aligned_blocks
+    )
+    compiled_small = replace(compiled, all_tokens=mod_tokens, left_aligned_blocks=mod_blocks)
+
+    # 1. Gemma 3: 6 layers (5 SWA sliding_window=16 + 1 global), QK-norm, custom scaling=64**-0.5
+    torch.manual_seed(301)
+    gcfg = Gemma3TextConfig(
+        vocab_size=512,
+        hidden_size=64,
+        num_hidden_layers=6,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=128,
+        sliding_window=16,
+        query_pre_attn_scalar=64,
+    )
+    gmodel = Gemma3ForCausalLM(gcfg).eval()
+    with torch.no_grad():
+        g_ref = gmodel(input_ids=ids, use_cache=False).logits[0, -1].float()
+
+    gcache = ImplicitRadixCache(
+        n_kv_heads=1 * 1,  # Only 1 global layer out of 6!
+        head_dim=32,
+        min_prefix_tokens=48,
+        trailing_window=24,  # >= sliding_window=16 -> exact SWA warm parity!
+        ssd_cache_dir=tmp_path / "gemma3_ssd",
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    geng = Photon2TorchEngine(gmodel, gcache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+    assert geng.handle.n_layers == 1
+    assert geng.handle.n_sliding_layers == 5
+
+    g_cold = geng.forward_compiled(compiled_small, top_k_evidence=64)
+    g_cold_cos = float(F.cosine_similarity(g_ref.unsqueeze(0), g_cold.logits[0, -1].float().unsqueeze(0)).item())
+    assert g_cold_cos >= 0.99999
+
+    g_warm = geng.forward_compiled(compiled_small, top_k_evidence=64)
+    g_warm_cos = float(F.cosine_similarity(g_ref.unsqueeze(0), g_warm.logits[0, -1].float().unsqueeze(0)).item())
+    assert g_warm_cos >= 0.995
+    assert int(torch.argmax(g_ref)) == int(torch.argmax(g_warm.logits[0, -1].float()))
+    geng.detach()
+
+    # 2. SmolLM3: 4 layers with layer 3 NoPE (`no_rope_layers=[1, 1, 1, 0]`)
+    torch.manual_seed(302)
+    scfg = SmolLM3Config(
+        vocab_size=512,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=128,
+        no_rope_layers=[1, 1, 1, 0],
+    )
+    smodel = SmolLM3ForCausalLM(scfg).eval()
+    with torch.no_grad():
+        s_ref = smodel(input_ids=ids, use_cache=False).logits[0, -1].float()
+
+    scache = ImplicitRadixCache(
+        n_kv_heads=4 * 1,
+        head_dim=32,
+        min_prefix_tokens=48,
+        trailing_window=24,
+        ssd_cache_dir=tmp_path / "smollm3_ssd",
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    seng = Photon2TorchEngine(smodel, scache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+    assert seng.handle.n_layers == 4
+    assert seng.handle.n_nope_layers == 1
+
+    s_cold = seng.forward_compiled(compiled_small, top_k_evidence=64)
+    s_cold_cos = float(F.cosine_similarity(s_ref.unsqueeze(0), s_cold.logits[0, -1].float().unsqueeze(0)).item())
+    assert s_cold_cos >= 0.99999
+
+    s_warm = seng.forward_compiled(compiled_small, top_k_evidence=64)
+    s_warm_cos = float(F.cosine_similarity(s_ref.unsqueeze(0), s_warm.logits[0, -1].float().unsqueeze(0)).item())
+    assert s_warm_cos >= 0.995
+    assert int(torch.argmax(s_ref)) == int(torch.argmax(s_warm.logits[0, -1].float()))
+    seng.detach()
