@@ -122,6 +122,10 @@ def compute_photon_sdpa(
     h_start = layer_idx * h_kv
     h_end = h_start + h_kv
 
+    # Preserve full FP32 precision on short-query / decode paths (`t_q <= 512`), eliminating
+    # unnecessary BF16/FP16 double-rounding of Semigroup summaries and dequantized k8v4 blocks.
+    kv_work_dtype = torch.float32 if t_q <= 512 else dtype
+
     # 1. Compressed Semigroup background slots with log-mass attention bias + bg_gate
     n_bg = len(bg_summaries)
     bg_log_m_1d: torch.Tensor | None = None
@@ -131,8 +135,8 @@ def compute_photon_sdpa(
         v_bg_np = np.stack([s.v_summary[h_start:h_end] for s in bg_summaries], axis=1)
         has_per_head = any(s.head_masses is not None for s in bg_summaries)
 
-        k_bg = torch.from_numpy(k_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
-        v_bg = torch.from_numpy(v_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
+        k_bg = torch.from_numpy(k_bg_np).to(device=device, dtype=kv_work_dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
+        v_bg = torch.from_numpy(v_bg_np).to(device=device, dtype=kv_work_dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
         if has_per_head:
             # Shape (H_kv, S) -> expand GQA -> (1, H_q, 1, S)
             log_m_2d = np.stack(
@@ -150,15 +154,15 @@ def compute_photon_sdpa(
     # 2. Dynamically promoted raw KV blocks (exact archived evidence restored from k8v4)
     n_promoted_toks = 0
     for k_blk, v_blk in promoted_raw_kv:
-        k_p = _expand_kv(k_blk.to(device=device, dtype=dtype))
-        v_p = _expand_kv(v_blk.to(device=device, dtype=dtype))
+        k_p = _expand_kv(k_blk.to(device=device, dtype=kv_work_dtype))
+        v_p = _expand_kv(v_blk.to(device=device, dtype=kv_work_dtype))
         n_promoted_toks += k_p.shape[2]
         k_parts.append(k_p)
         v_parts.append(v_p)
 
     # 3. Active uncompressed tail (causal within the active tail)
-    k_act = _expand_kv(k_active.to(device=device, dtype=dtype))
-    v_act = _expand_kv(v_active.to(device=device, dtype=dtype))
+    k_act = _expand_kv(k_active.to(device=device, dtype=kv_work_dtype))
+    v_act = _expand_kv(v_active.to(device=device, dtype=kv_work_dtype))
     t_a = k_act.shape[2]
     k_parts.append(k_act)
     v_parts.append(v_act)
@@ -197,29 +201,43 @@ def compute_photon_sdpa(
 
     # Fast Path 2: Tiled O(tile * T_k) SDPA for long joint / SWA / KVA prefills (32K-128K safe!)
     if t_q > 512:
-        tile_size = 512
         out_chunks: list[torch.Tensor] = []
-        for qs in range(0, t_q, tile_size):
-            qe = min(qs + tile_size, t_q)
-            tile_bias = _build_tile_bias(qs, qe, out_dtype=dtype)
-            out_chunks.append(
-                F.scaled_dot_product_attention(
-                    q[:, :, qs:qe, :],
-                    k_all,
-                    v_all,
-                    attn_mask=tile_bias,
-                    scale=scale,
+        # When Semigroup log(m) background slots are present and total_k is compact (e.g. KVA
+        # split prefill or warm fork), compute tiled FP32 softmax so BF16's 7-bit mantissa never
+        # quantizes `log(m_s) + bg_gate` partition biases.
+        if n_bg > 0 and total_k <= 4096:
+            tile_size = 128
+            k_f32_t = k_all.float().transpose(-2, -1)
+            v_f32 = v_all.float()
+            for qs in range(0, t_q, tile_size):
+                qe = min(qs + tile_size, t_q)
+                tile_bias_f32 = _build_tile_bias(qs, qe, out_dtype=torch.float32)
+                t_scores = torch.matmul(q[:, :, qs:qe, :].float(), k_f32_t) * scale + tile_bias_f32
+                t_probs = F.softmax(t_scores, dim=-1)
+                out_chunks.append(torch.matmul(t_probs, v_f32).to(dtype))
+        else:
+            tile_size = 512
+            for qs in range(0, t_q, tile_size):
+                qe = min(qs + tile_size, t_q)
+                tile_bias = _build_tile_bias(qs, qe, out_dtype=dtype)
+                out_chunks.append(
+                    F.scaled_dot_product_attention(
+                        q[:, :, qs:qe, :],
+                        k_all,
+                        v_all,
+                        attn_mask=tile_bias,
+                        scale=scale,
+                    )
                 )
-            )
         out = torch.cat(out_chunks, dim=2)
         last_bias = _build_tile_bias(t_q - 1, t_q, out_dtype=torch.float32)
         last_scores = torch.matmul(q[:, :, -1:, :].float(), k_all.float().transpose(-2, -1)) * scale + last_bias
         last_probs = F.softmax(last_scores, dim=-1)[:, :, 0, :]
     else:
         bias_all = _build_tile_bias(0, t_q, out_dtype=torch.float32)
-        scores = torch.matmul(q.float(), k_all.float().transpose(-2, -1)) * scale + bias_all
+        scores = torch.matmul(q.float(), k_all.transpose(-2, -1)) * scale + bias_all
         probs = F.softmax(scores, dim=-1)
-        out = torch.matmul(probs, v_all.float()).to(dtype)
+        out = torch.matmul(probs, v_all).to(dtype)
         last_probs = probs[:, :, -1, :]
 
     # Mass distribution telemetry (useful for verifying evidence recall & Zero-Breaker behavior)
@@ -713,6 +731,7 @@ class Photon2AttentionProxy(nn.Module):
             ctx.promoted_blocks_possible += len(ctx.scratchpad.promoted_block_indices)
             ctx.promoted_blocks_transferred += len(selected_blocks)
 
+            prom_dtype = torch.float32 if seq_len <= 512 else q.dtype
             h_start = self.layer_idx * self.n_kv_heads
             h_end = h_start + self.n_kv_heads
             for blk_idx in selected_blocks:
@@ -720,8 +739,8 @@ class Photon2AttentionProxy(nn.Module):
                 if pair is None:
                     continue
                 k_np, v_np = pair
-                k_t = torch.from_numpy(k_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=q.dtype)
-                v_t = torch.from_numpy(v_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=q.dtype)
+                k_t = torch.from_numpy(k_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=prom_dtype)
+                v_t = torch.from_numpy(v_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=prom_dtype)
                 promoted_tensors.append((k_t, v_t))
         if ctx.kva_bg_summaries:
             bg_list.extend(ctx.kva_bg_summaries)
@@ -995,6 +1014,8 @@ class TorchDecodeReport:
     kva_compacted_tokens: int = 0
     layer_tier_kv_reduction_pct: float = 0.0
     semantic_promoted_block_indices: tuple[int, ...] = ()
+    finish_reason: str = "stop"
+    hit_max_tokens: bool = False
 
 
 class HFTokenizerAdapter:
@@ -1534,9 +1555,11 @@ class Photon2TorchEngine:
                     cat_start = max(0, cat_end - max(1, w - 1))
                     key = (compiled.namespace_hash, blk.rolling_hash)
                     entry = self._swa_checkpoints.setdefault(key, {})
+                    # Store SWA boundary rings in float32 (bounded to 256 checkpoints) so BF16
+                    # outlier activations (> 65504) never overflow float16 to inf/NaN.
                     entry[swa_idx] = (
-                        k_cat[:, cat_start:cat_end, :].astype(np.float16).copy(),
-                        v_cat[:, cat_start:cat_end, :].astype(np.float16).copy(),
+                        k_cat[:, cat_start:cat_end, :].astype(np.float32).copy(),
+                        v_cat[:, cat_start:cat_end, :].astype(np.float32).copy(),
                     )
             keep_start = max(0, k_cat.shape[1] - max(1, w - 1))
             updated_tail[swa_idx] = (
@@ -2046,12 +2069,16 @@ class Photon2TorchEngine:
             ctx.recurrent_milestone_rel_ends = ()
             next_pos = compiled.total_tokens
 
+            stopped_by_eos = False
             for step_idx in range(max_new_tokens):
                 next_tok = _sample_next_token(
                     last_logits, temperature=temperature, top_p=top_p, generator=gen
                 )
                 generated.append(next_tok)
-                if next_tok in stop_set or step_idx + 1 == max_new_tokens:
+                if next_tok in stop_set:
+                    stopped_by_eos = True
+                    break
+                if step_idx + 1 == max_new_tokens:
                     break
                 ctx.position_offset = next_pos
                 step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=self.device)
@@ -2097,6 +2124,8 @@ class Photon2TorchEngine:
             if (ctx is not None and ctx.promoted_blocks_possible > 0)
             else 0.0
         )
+        finish_reason = "stop" if stopped_by_eos else "length"
+        hit_max_tokens = (not stopped_by_eos) and (len(generated) >= max_new_tokens)
         return TorchDecodeReport(
             generated_token_ids=tuple(generated),
             decoded_text=decoded_text,
@@ -2111,6 +2140,8 @@ class Photon2TorchEngine:
             kva_compacted_tokens=kva_compacted,
             layer_tier_kv_reduction_pct=kv_red_pct,
             semantic_promoted_block_indices=sem_promoted,
+            finish_reason=finish_reason,
+            hit_max_tokens=hit_max_tokens,
         )
 
     def generate(

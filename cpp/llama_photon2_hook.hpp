@@ -249,6 +249,14 @@ struct LlamaHookConfig {
      *     matched exact inclusion-exclusion residual background.
      */
     std::vector<uint32_t> critical_layers;
+
+    /**
+     * Optional Zone 1 cache-isolation salt for external zero-weight-edit runtime hooks
+     * (e.g., `--control-vector`, dynamic LoRA, or activation-steering profiles). When
+     * non-empty, commits and lookups derive an isolated namespace hash so stock and
+     * hooked KV prefixes can never cross-contaminate.
+     */
+    std::string runtime_profile_id;
 };
 
 struct SlotRestoreResult {
@@ -286,6 +294,7 @@ public:
 
     bool is_ready() const noexcept { return bridge_.is_open(); }
     bool is_critical_layer(uint32_t layer_idx) const noexcept;
+    Hash128 effective_namespace_hash(const Hash128 &base_namespace_hash) const;
     const LlamaHookConfig &config() const noexcept { return cfg_; }
     GgmlKvBridge &bridge() noexcept { return bridge_; }
     const GgmlKvBridge &bridge() const noexcept { return bridge_; }

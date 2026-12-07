@@ -781,6 +781,20 @@ bool LlamaPhoton2Hook::is_critical_layer(uint32_t layer_idx) const noexcept {
     return critical_layer_set_.find(layer_idx) != critical_layer_set_.end();
 }
 
+Hash128 LlamaPhoton2Hook::effective_namespace_hash(const Hash128 &base_namespace_hash) const {
+    if (cfg_.runtime_profile_id.empty()) {
+        return base_namespace_hash;
+    }
+    std::string base_hex;
+    base_hex.reserve(32u);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (uint8_t b : base_namespace_hash) {
+        base_hex.push_back(kHex[(b >> 4u) & 0x0Fu]);
+        base_hex.push_back(kHex[b & 0x0Fu]);
+    }
+    return make_namespace_hash(base_hex, "runtime_profile:" + cfg_.runtime_profile_id);
+}
+
 p2_status_t LlamaPhoton2Hook::capture_kv_cache_block(
     uint32_t layer_idx,
     uint32_t block_index,
@@ -819,7 +833,8 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
     const std::vector<std::string> *block_texts,
     const p2_radix_node_t **out_tip_node
 ) {
-    const p2_status_t st = bridge_.commit_prefix(namespace_hash, token_ids, n_tokens, out_tip_node);
+    const Hash128 eff_ns = effective_namespace_hash(namespace_hash);
+    const p2_status_t st = bridge_.commit_prefix(eff_ns, token_ids, n_tokens, out_tip_node);
     if (st != P2_OK) {
         return st;
     }
@@ -831,7 +846,7 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
     }
 
     std::lock_guard<std::mutex> lock(index_mu_);
-    ByteEngramScorer &scorer = engram_by_ns_[namespace_hash];
+    ByteEngramScorer &scorer = engram_by_ns_[eff_ns];
     for (uint32_t b = 0; b < n_blocks; ++b) {
         scorer.index_block_tokens(b, token_ids + static_cast<size_t>(b) * block_size, block_size);
         if (block_texts && b < block_texts->size() && !(*block_texts)[b].empty()) {
@@ -862,10 +877,11 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     }
 
     *out_result = SlotRestoreResult{};
+    const Hash128 eff_ns = effective_namespace_hash(namespace_hash);
 
     /* 1. Left-aligned radix lookup */
     p2_match_result_t match{};
-    const p2_status_t m_st = bridge_.match_prefix(namespace_hash, prompt_tokens, n_prompt_tokens, &match);
+    const p2_status_t m_st = bridge_.match_prefix(eff_ns, prompt_tokens, n_prompt_tokens, &match);
     if (m_st != P2_OK) {
         return m_st;
     }
@@ -887,7 +903,7 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     std::vector<EngramHit> hits;
     {
         std::lock_guard<std::mutex> lock(index_mu_);
-        auto it = engram_by_ns_.find(namespace_hash);
+        auto it = engram_by_ns_.find(eff_ns);
         if (it != engram_by_ns_.end()) {
             it->second.select_evidence_blocks(
                 query_text,
@@ -914,7 +930,7 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     /* 4. Fork-on-Query tiered restore (single NVMe pass + exact per-layer inclusion-exclusion) */
     RestoredAttentionContext restored{};
     const p2_status_t r_st = bridge_.fork_and_restore_tiered(
-        namespace_hash,
+        eff_ns,
         prompt_tokens,
         n_prompt_tokens,
         per_layer_promote,

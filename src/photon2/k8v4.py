@@ -14,12 +14,18 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import struct
 import threading
 import time
 from typing import Sequence
+
+try:
+    import fcntl as _fcntl
+except Exception:  # pragma: no cover (Windows)
+    _fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -285,6 +291,68 @@ def dequantize_k8v4(
     return k, v
 
 
+def _advise_dontneed(fd: int) -> bool:
+    """Hint the OS kernel not to retain cold `.k8v4` pages in host RAM page cache.
+
+    Prevents large 32K-1M cold NVMe spills from bloating Linux page cache and causing
+    cgroup OOM / PSI stalls: uses `POSIX_FADV_DONTNEED` on Linux and `F_NOCACHE` on macOS.
+    """
+    applied = False
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            applied = True
+        except OSError:
+            pass
+    if _fcntl is not None and hasattr(_fcntl, "F_NOCACHE"):
+        try:
+            _fcntl.fcntl(fd, _fcntl.F_NOCACHE, 1)
+            applied = True
+        except OSError:
+            pass
+    return applied
+
+
+def cap_omp_threads_to_cgroup(
+    *,
+    cgroup_cpu_max_path: str | Path = "/sys/fs/cgroup/cpu.max",
+    apply_env: bool = True,
+) -> int | None:
+    """Read Linux cgroup v2 `cpu.max` quota and cap OpenMP / PyTorch CPU threads cleanly.
+
+    Prevents severe OpenMP spin-barrier slowdowns when host core count exceeds the container
+    CPU quota (e.g., Docker / Kubernetes / Colab VMs). Returns the detected integer quota or
+    `None` if unlimited / not running under cgroup v2.
+    """
+    p = Path(cgroup_cpu_max_path)
+    if not p.is_file():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8").strip().split()
+        if len(raw) < 2 or raw[0] == "max":
+            return None
+        quota = int(raw[0])
+        period = int(raw[1])
+        if quota <= 0 or period <= 0:
+            return None
+        cap = max(1, math.floor(quota / period))
+    except (OSError, ValueError):
+        return None
+
+    if apply_env:
+        cap_str = str(cap)
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ[key] = cap_str
+        import sys
+
+        if "torch" in sys.modules:
+            try:
+                sys.modules["torch"].set_num_threads(cap)
+            except Exception:
+                pass
+    return cap
+
+
 @dataclass
 class _DiskEntry:
     key: str
@@ -313,6 +381,7 @@ class NVMeK8V4Store:
         encryption_key: bytes | None = None,
         namespace: str = "default",
         zdr: bool = False,
+        bypass_os_page_cache: bool = True,
     ) -> None:
         self.zdr = bool(zdr) or (cache_dir is None)
         self.cache_dir = Path(cache_dir) if (cache_dir is not None and not self.zdr) else None
@@ -320,6 +389,7 @@ class NVMeK8V4Store:
         self.ttl_seconds = float(ttl_seconds)
         self.namespace = namespace
         self.encrypt = bool(encrypt) and not self.zdr
+        self.bypass_os_page_cache = bool(bypass_os_page_cache)
 
         if self.encrypt:
             if not _HAS_CRYPTO:
@@ -459,7 +529,13 @@ class NVMeK8V4Store:
 
             path = self._entry_path(key)
             tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(payload)
+            with open(tmp, "wb") as f:
+                if self.bypass_os_page_cache:
+                    _advise_dontneed(f.fileno())
+                f.write(payload)
+                f.flush()
+                if self.bypass_os_page_cache:
+                    _advise_dontneed(f.fileno())
             tmp.replace(path)
 
             self._entries[key] = _DiskEntry(
@@ -503,7 +579,12 @@ class NVMeK8V4Store:
                 self.misses += 1
                 return None
 
-            payload = entry.path.read_bytes()
+            with open(entry.path, "rb") as f:
+                if self.bypass_os_page_cache:
+                    _advise_dontneed(f.fileno())
+                payload = f.read()
+                if self.bypass_os_page_cache:
+                    _advise_dontneed(f.fileno())
             tag = payload[:4]
             if tag == b"ENC1":
                 if self._aesgcm is None:

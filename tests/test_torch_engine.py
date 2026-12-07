@@ -908,3 +908,83 @@ def test_hybrid_lexical_and_inflight_semantic_tier0_routing_zero_overlap(tmp_pat
 
     engine.detach()
     assert compute_model_weight_fingerprint(model) == fp_before
+
+
+def test_fp32_sdpa_precision_truncation_telemetry_and_swa_bf16_outlier_safety(tmp_path: Path) -> None:
+    """Verify FP32 tiled log(m) bias, decode finish_reason/hit_max_tokens, and SWA float32 overflow safety."""
+    from photon2.semigroup import SemigroupSummary
+    from photon2.torch_engine import compute_photon_sdpa
+    import numpy as np
+
+    # 1. Tiled BF16 path (`t_q > 512`) with Semigroup log(m) summaries must stay close to exact FP32
+    torch.manual_seed(707)
+    q_f32 = torch.randn(1, 4, 544, 32, dtype=torch.float32) * 0.5
+    k_f32 = torch.randn(1, 2, 544, 32, dtype=torch.float32) * 0.5
+    v_f32 = torch.randn(1, 2, 544, 32, dtype=torch.float32) * 0.5
+    bg = [
+        SemigroupSummary(
+            k_summary=np.random.default_rng(i).standard_normal((2, 32), dtype=np.float32) * 0.5,
+            v_summary=np.random.default_rng(i + 100).standard_normal((2, 32), dtype=np.float32) * 0.5,
+            mass=512.0,
+            block_indices=(i,),
+        )
+        for i in range(4)
+    ]
+    out_ref, _ = compute_photon_sdpa(q_f32, k_active=k_f32, v_active=v_f32, bg_summaries=bg, n_kv_heads=2)
+    out_bf16, _ = compute_photon_sdpa(
+        q_f32.to(torch.bfloat16),
+        k_active=k_f32.to(torch.bfloat16),
+        v_active=v_f32.to(torch.bfloat16),
+        bg_summaries=bg,
+        n_kv_heads=2,
+    )
+    cos = float(F.cosine_similarity(out_ref.reshape(-1)[None], out_bf16.float().reshape(-1)[None]).item())
+    assert cos >= 0.9999
+
+    # 2. Decode truncation telemetry (`finish_reason` & `hit_max_tokens`)
+    model = _build_tiny_model()
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=16)
+    doc = DocumentRef("d_trunc", " ".join(f"tok_{i}" for i in range(90)))
+    compiled = compiler.compile(
+        config=ModelConfig(model="mini-trunc"),
+        system_instruction="Be brief.",
+        user_query="Answer.",
+        documents=[doc],
+    )
+    cache = ImplicitRadixCache(
+        n_kv_heads=4,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=16,
+        ssd_cache_dir=tmp_path / "trunc_ssd",
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu")
+    rep_len = engine.generate_tokens(compiled, max_new_tokens=5, temperature=0.0)
+    assert rep_len.finish_reason == "length"
+    assert rep_len.hit_max_tokens is True
+
+    stop_tok = rep_len.generated_token_ids[1]
+    rep_stop = engine.generate_tokens(
+        compiled, max_new_tokens=5, temperature=0.0, stop_token_ids=(stop_tok,)
+    )
+    assert rep_stop.finish_reason == "stop"
+    assert rep_stop.hit_max_tokens is False
+    assert rep_stop.decode_steps == 2
+
+    # 3. SWA checkpoint stores float32 (no float16 overflow > 65504 -> no inf/NaN!)
+    from photon2.torch_engine import _ActiveExecutionContext
+
+    engine.handle.n_sliding_layers = 1
+    engine._swa_windows = {0: 8}
+    ctx = _ActiveExecutionContext()
+    big = np.full((2, compiled.total_tokens, 16), 100000.0, dtype=np.float32)
+    ctx.capture_swa_by_layer[0] = (big, big)
+    match = cache.match_prefix(compiled)
+    engine._save_swa_checkpoints(compiled, match, ctx, chunk_start_tok=0)
+    assert engine._swa_checkpoints
+    for ckpt in engine._swa_checkpoints.values():
+        k_s, v_s = ckpt[0]
+        assert k_s.dtype == np.float32 and v_s.dtype == np.float32
+        assert np.all(np.isfinite(k_s)) and float(k_s[0, 0, 0]) == 100000.0
+    engine.detach()

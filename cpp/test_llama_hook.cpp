@@ -717,7 +717,16 @@ bool test_concurrent_multislot_hook_safety() {
     CHECK_TRUE(hook.cache_stats().active_scratchpads == 0u,
                "all scratchpads must be released cleanly");
 
-    std::cout << "[PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety "
+    /* Verify Zone 1 runtime_profile_id isolates external runtime hooks from stock KV prefixes */
+    photon2::LlamaHookConfig hcfg_steered = hcfg;
+    hcfg_steered.runtime_profile_id = "control-vector-v1@dose=1.0";
+    photon2::LlamaPhoton2Hook steered_hook(hcfg_steered);
+    const photon2::Hash128 stock_eff = hook.effective_namespace_hash(ns);
+    const photon2::Hash128 steered_eff = steered_hook.effective_namespace_hash(ns);
+    CHECK_TRUE(stock_eff == ns, "stock hook must preserve base namespace hash untouched");
+    CHECK_TRUE(!(steered_eff == stock_eff), "runtime_profile_id must isolate namespace hash");
+
+    std::cout << "[PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety + runtime_profile_id isolation "
               << "(" << completed.load() << " isolated cycles, active_scratchpads=0, canaries intact)\n";
     return true;
 }

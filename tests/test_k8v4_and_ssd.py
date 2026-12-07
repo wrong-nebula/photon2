@@ -90,3 +90,29 @@ def test_nvme_store_aes256_gcm_lru_ttl_and_zdr(tmp_path: Path) -> None:
     zdr_store = NVMeK8V4Store(tmp_path / "zdr", zdr=True)
     assert not zdr_store.put("b1", blk)
     assert not (tmp_path / "zdr").exists()
+
+
+def test_nvme_page_cache_bypass_and_cgroup_omp_cap(tmp_path: Path) -> None:
+    from photon2.k8v4 import cap_omp_threads_to_cgroup
+
+    rng = np.random.default_rng(19)
+    k = rng.standard_normal((2, 16, 32), dtype=np.float32)
+    v = rng.standard_normal((2, 16, 32), dtype=np.float32)
+    blk = quantize_k8v4(k, v, group_size=16)
+
+    store = NVMeK8V4Store(tmp_path / "nocache", encrypt=False, bypass_os_page_cache=True)
+    assert store.put("k1", blk)
+    restored = store.get("k1")
+    assert restored is not None
+    assert np.array_equal(restored.k_q, blk.k_q)
+    assert np.array_equal(restored.v_q, blk.v_q)
+
+    # Synthetic cgroup v2 cpu.max parsing (apply_env=False keeps test runner env untouched)
+    cpu_max_limited = tmp_path / "cpu.max.limited"
+    cpu_max_limited.write_text("400000 100000\n", encoding="utf-8")
+    assert cap_omp_threads_to_cgroup(cgroup_cpu_max_path=cpu_max_limited, apply_env=False) == 4
+
+    cpu_max_unlim = tmp_path / "cpu.max.max"
+    cpu_max_unlim.write_text("max 100000\n", encoding="utf-8")
+    assert cap_omp_threads_to_cgroup(cgroup_cpu_max_path=cpu_max_unlim, apply_env=False) is None
+    assert cap_omp_threads_to_cgroup(cgroup_cpu_max_path=tmp_path / "missing", apply_env=False) is None

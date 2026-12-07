@@ -168,5 +168,8 @@ def test_prime_then_parallel_fanout_ordering_and_concurrency() -> None:
     for q in queries[1:]:
         assert timings[q][0] >= q0_end - 0.002
 
-    # Parallelism invariant: 5 * 50ms sequential = 250ms; prime + 4 parallel ~= 100ms
-    assert wall < 0.21
+    # Parallelism invariant: q1..q4 must overlap in wall time (deterministic even on busy CI VMs)
+    parallel_starts = [timings[q][0] for q in queries[1:]]
+    parallel_ends = [timings[q][1] for q in queries[1:]]
+    assert max(parallel_starts) < min(parallel_ends)
+    assert wall < 0.40

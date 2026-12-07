@@ -14,7 +14,14 @@ from .eval_harness import (
     evaluate_native_c11_speedup,
     run_full_eval,
 )
-from .k8v4 import K8V4Block, NVMeK8V4Store, apply_rope, dequantize_k8v4, quantize_k8v4
+from .k8v4 import (
+    K8V4Block,
+    NVMeK8V4Store,
+    apply_rope,
+    cap_omp_threads_to_cgroup,
+    dequantize_k8v4,
+    quantize_k8v4,
+)
 from .native import (
     native_apply_rope,
     native_audit_zero_breaker,
@@ -114,6 +121,7 @@ __all__ = [
     "UsageTelemetry",
     "apply_rope",
     "audit_zero_breaker",
+    "cap_omp_threads_to_cgroup",
     "compact_leaf_block",
     "compact_leaf_block_fps",
     "create_gateway_app",

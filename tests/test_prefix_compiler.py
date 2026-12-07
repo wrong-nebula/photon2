@@ -142,3 +142,36 @@ def test_chatml_prompt_format_preserves_namespace_isolation_and_prefix_hashes() 
     assert p1.left_aligned_blocks[0].zone == 3
     assert "im_start" in p1.left_aligned_blocks[0].text
     assert "zone1_config" not in p1.left_aligned_blocks[0].text
+
+
+def test_zone1_runtime_profile_id_isolates_external_runtime_hooks() -> None:
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=32, trailing_window=16)
+    doc = DocumentRef(doc_id="ops", text=" ".join(f"entry_{i}" for i in range(60)))
+    base = compiler.compile(
+        config=ModelConfig(model="qwen3-8b", thinking_level="low"),
+        system_instruction="Be exact.",
+        user_query="Check entry_5.",
+        documents=[doc],
+    )
+    explicit_none = compiler.compile(
+        config=ModelConfig(model="qwen3-8b", thinking_level="low", runtime_profile_id=None),
+        system_instruction="Be exact.",
+        user_query="Check entry_5.",
+        documents=[doc],
+    )
+    hook_a = compiler.compile(
+        config=ModelConfig(model="qwen3-8b", thinking_level="low", runtime_profile_id="ctrl-vec-v1@dose=1.0"),
+        system_instruction="Be exact.",
+        user_query="Check entry_5.",
+        documents=[doc],
+    )
+    hook_b = compiler.compile(
+        config=ModelConfig(model="qwen3-8b", thinking_level="low", runtime_profile_id="lora-sec-v2"),
+        system_instruction="Be exact.",
+        user_query="Check entry_5.",
+        documents=[doc],
+    )
+    assert base.namespace_hash == explicit_none.namespace_hash
+    assert base.namespace_hash != hook_a.namespace_hash
+    assert hook_a.namespace_hash != hook_b.namespace_hash
+    assert base.left_aligned_blocks[0].rolling_hash != hook_a.left_aligned_blocks[0].rolling_hash

@@ -206,12 +206,14 @@ class CanonicalPrefixCompiler:
         self.prompt_format = prompt_format
 
     def _serialize_zone1(self, config: ModelConfig) -> str:
-        payload = {
+        payload: dict[str, Any] = {
             "model": config.model,
             "thinking_level": config.thinking_level,
             "structured_json_mode": config.structured_json_mode,
             "builtin_server_tools": sorted(config.builtin_server_tools),
         }
+        if config.runtime_profile_id is not None:
+            payload["runtime_profile_id"] = config.runtime_profile_id
         return f"<|zone1_config|>{_canonical_json(payload)}<|end_zone1|>\n"
 
     def _serialize_zone2(

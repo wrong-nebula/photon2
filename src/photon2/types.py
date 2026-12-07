@@ -31,12 +31,18 @@ ToolKind = Literal["builtin", "custom", "mcp"]
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Zone 1 configuration; mutating any field invalidates 100% of the prefix."""
+    """Zone 1 configuration; mutating any field invalidates 100% of the prefix.
+
+    `runtime_profile_id`: optional opaque identifier for external zero-weight-edit
+    runtime hooks (e.g., LoRA adapter, control/steering vector profile + dose). When
+    set, it salts the Zone 1 namespace hash so steered and stock KV caches never collide.
+    """
 
     model: str = "gemini-4-neon"
     thinking_level: ThinkingLevel = "high"
     structured_json_mode: bool = False
     builtin_server_tools: tuple[str, ...] = ()
+    runtime_profile_id: str | None = None
 
 
 @dataclass(frozen=True)

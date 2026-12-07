@@ -340,6 +340,8 @@ def run_eval(
                             "promoted_blocks": list(dec.promoted_block_indices),
                             "output": dec.decoded_text.strip(),
                             "found": found_in_out,
+                            "finish_reason": dec.finish_reason,
+                            "hit_max_tokens": dec.hit_max_tokens,
                         }
                     )
 

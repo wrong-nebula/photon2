@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +26,11 @@
 #include <sstream>
 #include <unordered_map>
 #include <utility>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -41,6 +47,25 @@ double now_epoch_seconds() noexcept {
     using clock = std::chrono::system_clock;
     const auto dur = clock::now().time_since_epoch();
     return std::chrono::duration<double>(dur).count();
+}
+
+void advise_file_dontneed(FILE *fp) noexcept {
+    if (!fp) {
+        return;
+    }
+#if defined(__linux__)
+    const int fd = ::fileno(fp);
+    if (fd >= 0) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#elif defined(__APPLE__)
+    const int fd = ::fileno(fp);
+    if (fd >= 0) {
+        (void)::fcntl(fd, F_NOCACHE, 1);
+    }
+#else
+    (void)fp;
+#endif
 }
 
 uint32_t effective_group_size(uint32_t head_dim, uint32_t requested) noexcept {
@@ -1311,14 +1336,16 @@ p2_status_t save_pk8v4_file(
     const std::string tmp_path = path + ".tmp." + std::to_string(seq);
 
     {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
+        FILE *fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!fp) {
             return P2_ERR_IO;
         }
-        ofs.write(reinterpret_cast<const char *>(out.data()),
-                  static_cast<std::streamsize>(out.size()));
-        if (!ofs.good()) {
-            ofs.close();
+        advise_file_dontneed(fp);
+        const size_t written = std::fwrite(out.data(), 1u, out.size(), fp);
+        const int flush_rc = std::fflush(fp);
+        advise_file_dontneed(fp);
+        const int close_rc = std::fclose(fp);
+        if (written != out.size() || flush_rc != 0 || close_rc != 0) {
             std::error_code ec;
             std::filesystem::remove(tmp_path, ec);
             return P2_ERR_IO;
@@ -1343,17 +1370,29 @@ p2_status_t load_pk8v4_file(
         return P2_ERR_INVALID_ARG;
     }
 
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) {
+    FILE *fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
         return P2_ERR_IO;
     }
-    const std::streamoff sz = ifs.tellg();
-    if (sz < 52) {
+    advise_file_dontneed(fp);
+    if (std::fseek(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return P2_ERR_IO;
+    }
+    const long sz = std::ftell(fp);
+    if (sz < 52L) {
+        std::fclose(fp);
         return P2_ERR_INTEGRITY;
     }
-    ifs.seekg(0, std::ios::beg);
+    if (std::fseek(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return P2_ERR_IO;
+    }
     std::vector<uint8_t> raw(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char *>(raw.data()), sz)) {
+    const size_t n_read = std::fread(raw.data(), 1u, raw.size(), fp);
+    advise_file_dontneed(fp);
+    std::fclose(fp);
+    if (n_read != raw.size()) {
         return P2_ERR_IO;
     }
 
