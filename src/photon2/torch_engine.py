@@ -111,13 +111,13 @@ def compute_photon_sdpa(
 
     k_parts: list[torch.Tensor] = []
     v_parts: list[torch.Tensor] = []
-    bias_parts: list[torch.Tensor] = []
 
     h_start = layer_idx * h_kv
     h_end = h_start + h_kv
 
     # 1. Compressed Semigroup background slots with log-mass attention bias + bg_gate
     n_bg = len(bg_summaries)
+    bg_log_m_1d: torch.Tensor | None = None
     if n_bg > 0:
         k_bg_np = np.stack([s.k_summary[h_start:h_end] for s in bg_summaries], axis=1)  # (H_kv, S, D)
         v_bg_np = np.stack([s.v_summary[h_start:h_end] for s in bg_summaries], axis=1)
@@ -125,23 +125,19 @@ def compute_photon_sdpa(
 
         k_bg = torch.from_numpy(k_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
         v_bg = torch.from_numpy(v_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
-        b_bg = torch.from_numpy(log_m_np).to(device=device, dtype=torch.float32).view(1, 1, 1, n_bg)
-        b_bg = b_bg.expand(bsz, h_q, t_q, n_bg)
+        bg_log_m_1d = torch.from_numpy(log_m_np).to(device=device, dtype=torch.float32)
 
         k_parts.append(_expand_kv(k_bg))
         v_parts.append(_expand_kv(v_bg))
-        bias_parts.append(b_bg)
 
     # 2. Dynamically promoted raw KV blocks (exact archived evidence restored from k8v4)
     n_promoted_toks = 0
     for k_blk, v_blk in promoted_raw_kv:
         k_p = _expand_kv(k_blk.to(device=device, dtype=dtype))
         v_p = _expand_kv(v_blk.to(device=device, dtype=dtype))
-        t_p = k_p.shape[2]
-        n_promoted_toks += t_p
+        n_promoted_toks += k_p.shape[2]
         k_parts.append(k_p)
         v_parts.append(v_p)
-        bias_parts.append(torch.zeros((bsz, h_q, t_q, t_p), device=device, dtype=torch.float32))
 
     # 3. Active uncompressed tail (causal within the active tail)
     k_act = _expand_kv(k_active.to(device=device, dtype=dtype))
@@ -150,28 +146,63 @@ def compute_photon_sdpa(
     k_parts.append(k_act)
     v_parts.append(v_act)
 
-    act_bias = torch.zeros((bsz, h_q, t_q, t_a), device=device, dtype=torch.float32)
     sw = int(sliding_window) if (sliding_window is not None and int(sliding_window) > 0) else None
-    if (causal_active and t_q > 1) or (sw is not None and t_a > 0):
-        # Assume queries align to the last t_q positions of k_active
-        q_pos = torch.arange(t_a - t_q, t_a, device=device)[:, None]
-        k_pos = torch.arange(t_a, device=device)[None, :]
-        mask = k_pos > q_pos
-        if sw is not None:
-            mask = mask | ((q_pos - k_pos) >= sw)
-        act_bias = act_bias.masked_fill(mask[None, None, :, :], float("-inf"))
-    bias_parts.append(act_bias)
 
-    k_all = torch.cat(k_parts, dim=2)
-    v_all = torch.cat(v_parts, dim=2)
-    bias_all = torch.cat(bias_parts, dim=3)
+    # Fast Path 1: O(T) Flash / MemEfficient SDPA for long pure-causal active prefills (32K-128K safe!)
+    if n_bg == 0 and n_promoted_toks == 0 and sw is None and causal_active and t_q == t_a and t_q > 512:
+        out = F.scaled_dot_product_attention(q, k_act, v_act, is_causal=True, scale=scale)
+        return out, {
+            "bg_mass": 0.0,
+            "promoted_mass": 0.0,
+            "active_mass": 1.0,
+        }
 
-    scores = torch.matmul(q.float(), k_all.float().transpose(-2, -1)) * scale + bias_all
-    probs = F.softmax(scores, dim=-1)
-    out = torch.matmul(probs, v_all.float()).to(dtype)
+    k_all = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=2)
+    v_all = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=2)
+    total_k = k_all.shape[2]
+
+    def _build_tile_bias(q_start_rel: int, q_end_rel: int, *, out_dtype: torch.dtype) -> torch.Tensor:
+        tile_q = q_end_rel - q_start_rel
+        bias = torch.zeros((1, 1, tile_q, total_k), device=device, dtype=out_dtype)
+        if bg_log_m_1d is not None:
+            bias[..., :n_bg] = bg_log_m_1d.to(dtype=out_dtype).view(1, 1, 1, n_bg)
+        if (causal_active and t_q > 1) or (sw is not None and t_a > 0):
+            q_pos = torch.arange(t_a - t_q + q_start_rel, t_a - t_q + q_end_rel, device=device)[:, None]
+            k_pos = torch.arange(t_a, device=device)[None, :]
+            mask = k_pos > q_pos
+            if sw is not None:
+                mask = mask | ((q_pos - k_pos) >= sw)
+            bias[..., n_bg + n_promoted_toks :].masked_fill_(mask[None, None, :, :], float("-inf"))
+        return bias
+
+    # Fast Path 2: Tiled O(tile * T_k) SDPA for long joint / SWA / KVA prefills (32K-128K safe!)
+    if t_q > 512:
+        tile_size = 512
+        out_chunks: list[torch.Tensor] = []
+        for qs in range(0, t_q, tile_size):
+            qe = min(qs + tile_size, t_q)
+            tile_bias = _build_tile_bias(qs, qe, out_dtype=dtype)
+            out_chunks.append(
+                F.scaled_dot_product_attention(
+                    q[:, :, qs:qe, :],
+                    k_all,
+                    v_all,
+                    attn_mask=tile_bias,
+                    scale=scale,
+                )
+            )
+        out = torch.cat(out_chunks, dim=2)
+        last_bias = _build_tile_bias(t_q - 1, t_q, out_dtype=torch.float32)
+        last_scores = torch.matmul(q[:, :, -1:, :].float(), k_all.float().transpose(-2, -1)) * scale + last_bias
+        last_probs = F.softmax(last_scores, dim=-1)[:, :, 0, :]
+    else:
+        bias_all = _build_tile_bias(0, t_q, out_dtype=torch.float32)
+        scores = torch.matmul(q.float(), k_all.float().transpose(-2, -1)) * scale + bias_all
+        probs = F.softmax(scores, dim=-1)
+        out = torch.matmul(probs, v_all.float()).to(dtype)
+        last_probs = probs[:, :, -1, :]
 
     # Mass distribution telemetry (useful for verifying evidence recall & Zero-Breaker behavior)
-    last_probs = probs[:, :, -1, :]  # (B, H_q, total_keys)
     bg_mass = float(last_probs[..., :n_bg].sum(dim=-1).mean().item()) if n_bg > 0 else 0.0
     prom_mass = (
         float(last_probs[..., n_bg : n_bg + n_promoted_toks].sum(dim=-1).mean().item())
@@ -869,18 +900,26 @@ class Photon2TorchEngine:
         detach_photon2(self.handle)
 
     def _call_model(self, input_ids: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
-        """Invoke model cleanly with exact `position_ids` for both plain nn.Module and HF CausalLM."""
+        """Invoke model cleanly with exact `position_ids` and `logits_to_keep=1` (saves 10GB+ lm_head VRAM at 32K+)."""
         seq_len = input_ids.shape[1]
         pos_ids = torch.arange(
             position_offset, position_offset + seq_len, device=input_ids.device, dtype=torch.long
         ).unsqueeze(0)
         try:
-            out = self.model(input_ids=input_ids, position_ids=pos_ids, use_cache=False)
+            out = self.model(
+                input_ids=input_ids,
+                position_ids=pos_ids,
+                use_cache=False,
+                logits_to_keep=1,
+            )
         except TypeError:
             try:
-                out = self.model(input_ids=input_ids, use_cache=False)
+                out = self.model(input_ids=input_ids, position_ids=pos_ids, use_cache=False)
             except TypeError:
-                out = self.model(input_ids)
+                try:
+                    out = self.model(input_ids=input_ids, use_cache=False)
+                except TypeError:
+                    out = self.model(input_ids)
         return _extract_logits(out)
 
     def _extract_captured_blocks(
