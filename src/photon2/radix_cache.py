@@ -153,6 +153,8 @@ class ImplicitRadixCache:
         zdr: bool = False,
         rope_layout: RoPELayout = RoPELayout.POST_ROPE,
         k8v4_group_size: int = 32,
+        pin_sink_blocks: int = 1,
+        expand_right_neighbor: bool = True,
     ) -> None:
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
@@ -164,6 +166,8 @@ class ImplicitRadixCache:
         self.ram_ttl_seconds = float(ram_ttl_seconds)
         self.rope_layout = rope_layout
         self.k8v4_group_size = int(k8v4_group_size)
+        self.pin_sink_blocks = max(0, int(pin_sink_blocks))
+        self.expand_right_neighbor = bool(expand_right_neighbor)
         self.zdr = bool(zdr)
 
         self.ssd_store = NVMeK8V4Store(
@@ -728,18 +732,38 @@ class ImplicitRadixCache:
 
         promoted_raw: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         promoted_leaves: dict[int, SemigroupSummary] = {}
-        for hit in hits:
-            node = node_by_block.get(hit.block_index)
-            if node is None:
-                continue
+
+        def _promote_node(node: RadixPrefixNode) -> None:
+            if node.block_index in promoted_raw:
+                return
             restored = self._load_raw_kv_for_node(
                 node,
                 target_position_offset=node.start_token,
                 now=now,
             )
             if restored is not None:
-                promoted_raw[hit.block_index] = restored
-                promoted_leaves[hit.block_index] = node.compressed_leaf
+                promoted_raw[node.block_index] = restored
+                promoted_leaves[node.block_index] = node.compressed_leaf
+
+        for hit in hits:
+            node = node_by_block.get(hit.block_index)
+            if node is not None:
+                _promote_node(node)
+
+        # Boundary continuation guard: real BPE tokenizers can split a target answer
+        # across fixed left-aligned block boundaries (block b -> b+1). Promote the
+        # immediate right neighbor of the top-2 evidence anchors so split spans stay intact.
+        if top_k_evidence > 0 and self.expand_right_neighbor:
+            for hit in hits[:2]:
+                nxt = node_by_block.get(hit.block_index + 1)
+                if nxt is not None:
+                    _promote_node(nxt)
+
+        # Pin initial attention-sink / control-plane prefix blocks whenever evidence promotion
+        # is active (`top_k_evidence > 0`), preventing sink key distortion in real pretrained LLMs.
+        if top_k_evidence > 0 and self.pin_sink_blocks > 0:
+            for sink_node in chain[: self.pin_sink_blocks]:
+                _promote_node(sink_node)
 
         # Fold remaining prefix blocks into superblocks with exact inclusion-exclusion
         background: list[SemigroupSummary] = []

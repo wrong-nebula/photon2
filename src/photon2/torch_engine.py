@@ -319,6 +319,26 @@ class _ActiveExecutionContext:
     total_q_tokens_projected: int = 0
 
 
+def _hf_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """HuggingFace half-split rotary helper: `[-x2, x1]`."""
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _apply_hf_position_embeddings(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply exact HF `(cos, sin)` position_embeddings to `(B, H, T, D)` tensors."""
+    cos, sin = position_embeddings
+    cos = cos.unsqueeze(1).to(dtype=q.dtype, device=q.device)
+    sin = sin.unsqueeze(1).to(dtype=q.dtype, device=q.device)
+    q_rot = (q * cos) + (_hf_rotate_half(q) * sin)
+    k_rot = (k * cos) + (_hf_rotate_half(k) * sin)
+    return q_rot, k_rot
+
+
 class Photon2AttentionProxy(nn.Module):
     """Reversible non-destructive wrapper around any standard 4-projection attention module."""
 
@@ -336,46 +356,55 @@ class Photon2AttentionProxy(nn.Module):
         self._ctx_provider = ctx_provider
         self.hf_tuple_output = bool(hf_tuple_output)
 
-        # Infer head dimensions from the frozen wrapped module without mutating weights
+        # Infer exact head geometry from weight shapes + optional HF config
         cfg = getattr(wrapped, "config", None)
-        self.n_heads: int = int(
-            getattr(
-                wrapped,
-                "n_heads",
+        q_out = int(wrapped.q_proj.weight.shape[0])
+        k_out = int(wrapped.k_proj.weight.shape[0])
+        explicit_hd = getattr(wrapped, "head_dim", None)
+        if explicit_hd is not None:
+            self.head_dim = int(explicit_hd)
+            self.n_heads = q_out // self.head_dim
+            self.n_kv_heads = k_out // self.head_dim
+        else:
+            self.n_heads = int(
                 getattr(
                     wrapped,
-                    "num_heads",
-                    getattr(cfg, "num_attention_heads", 4) if cfg is not None else 4,
-                ),
+                    "n_heads",
+                    getattr(
+                        wrapped,
+                        "num_heads",
+                        getattr(cfg, "num_attention_heads", 4) if cfg is not None else 4,
+                    ),
+                )
             )
-        )
-        self.n_kv_heads: int = int(
-            getattr(
-                wrapped,
-                "n_kv_heads",
-                getattr(
-                    wrapped,
-                    "num_key_value_heads",
-                    getattr(cfg, "num_key_value_heads", self.n_heads)
-                    if cfg is not None
-                    else self.n_heads,
-                ),
-            )
-        )
-        q_out = wrapped.q_proj.weight.shape[0]
-        self.head_dim: int = int(getattr(wrapped, "head_dim", q_out // self.n_heads))
-        self.d_model: int = int(wrapped.o_proj.weight.shape[0])
+            self.head_dim = q_out // self.n_heads
+            self.n_kv_heads = k_out // self.head_dim
+        self.d_model = int(wrapped.o_proj.weight.shape[0])
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: Any = None,
         *args: Any,
+        position_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Any:
         ctx = self._ctx_provider()
         if ctx is None:
-            return self.wrapped(hidden_states, position_ids=position_ids, *args, **kwargs)
+            if position_embeddings is not None or attention_mask is not None or past_key_values is not None:
+                return self.wrapped(
+                    hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    *args,
+                    **kwargs,
+                )
+            if position_ids is not None:
+                return self.wrapped(hidden_states, position_ids=position_ids, *args, **kwargs)
+            return self.wrapped(hidden_states, *args, **kwargs)
 
         ctx.forward_calls += 1
         bsz, seq_len, _ = hidden_states.shape
@@ -399,15 +428,16 @@ class Photon2AttentionProxy(nn.Module):
             .transpose(1, 2)
         )
 
-        # During autoregressive decode (use_active_kv_cache=True), always use ctx.position_offset
-        if ctx.use_active_kv_cache or position_ids is None:
-            pos = torch.arange(
-                ctx.position_offset, ctx.position_offset + seq_len, device=device, dtype=torch.long
-            )
-        else:
-            pos = position_ids.view(-1).to(device=device)
-
-        if ctx.rope_layout != RoPELayout.NOPE:
+        # Prefer exact HF-supplied `position_embeddings=(cos, sin)` when available (transformers 5.x)
+        if position_embeddings is not None and ctx.rope_layout != RoPELayout.NOPE:
+            q_rot, k_rot = _apply_hf_position_embeddings(q, k_pre, position_embeddings)
+        elif ctx.rope_layout != RoPELayout.NOPE:
+            if ctx.use_active_kv_cache or position_ids is None:
+                pos = torch.arange(
+                    ctx.position_offset, ctx.position_offset + seq_len, device=device, dtype=torch.long
+                )
+            else:
+                pos = position_ids.view(-1).to(device=device)
             q_rot = _torch_apply_rope(q, pos)
             k_rot = _torch_apply_rope(k_pre, pos)
         else:
@@ -492,11 +522,13 @@ class Photon2AttachHandle:
 
 
 def compute_model_weight_fingerprint(model: nn.Module) -> str:
-    """SHA-256 fingerprint over all frozen model weights to guarantee zero mutation."""
+    """SHA-256 fingerprint over all frozen model weights (including bfloat16/fp16) to guarantee zero mutation."""
     h = hashlib.sha256()
     for name, param in sorted(model.named_parameters()):
         h.update(name.encode("utf-8"))
-        h.update(param.detach().cpu().contiguous().numpy().tobytes())
+        h.update(str(param.dtype).encode("utf-8"))
+        raw = param.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        h.update(raw.tobytes())
     return h.hexdigest()
 
 
@@ -695,12 +727,19 @@ class Photon2TorchEngine:
     def detach(self) -> None:
         detach_photon2(self.handle)
 
-    def _call_model(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Invoke model cleanly whether it is a plain nn.Module or an HF CausalLM."""
+    def _call_model(self, input_ids: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
+        """Invoke model cleanly with exact `position_ids` for both plain nn.Module and HF CausalLM."""
+        seq_len = input_ids.shape[1]
+        pos_ids = torch.arange(
+            position_offset, position_offset + seq_len, device=input_ids.device, dtype=torch.long
+        ).unsqueeze(0)
         try:
-            out = self.model(input_ids=input_ids, use_cache=False)
+            out = self.model(input_ids=input_ids, position_ids=pos_ids, use_cache=False)
         except TypeError:
-            out = self.model(input_ids)
+            try:
+                out = self.model(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                out = self.model(input_ids)
         return _extract_logits(out)
 
     def _commit_and_audit(
@@ -787,7 +826,7 @@ class Photon2TorchEngine:
         )
         self.handle.set_context(ctx)
         try:
-            logits = self._call_model(input_ids)
+            logits = self._call_model(input_ids, position_offset=start_tok)
         finally:
             self.handle.set_context(None)
 
@@ -885,7 +924,7 @@ class Photon2TorchEngine:
         self.handle.set_context(ctx)
         try:
             # Step 0: prefill uncached suffix and seed active_kv_by_layer
-            logits = self._call_model(prefill_ids)
+            logits = self._call_model(prefill_ids, position_offset=start_tok)
             ttft_ms = (time.perf_counter() - t0) * 1000.0
             zb_violations, zb_checks = self._commit_and_audit(
                 compiled, match, ctx, start_tok=start_tok, audit_breakers=audit_breakers
@@ -911,7 +950,7 @@ class Photon2TorchEngine:
                     break
                 ctx.position_offset = next_pos
                 step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=self.device)
-                step_logits = self._call_model(step_ids)
+                step_logits = self._call_model(step_ids, position_offset=next_pos)
                 last_logits = step_logits[0, -1]
                 next_pos += 1
         finally:

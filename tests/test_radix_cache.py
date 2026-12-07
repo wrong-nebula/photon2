@@ -131,3 +131,41 @@ def test_pre_rope_detects_reusable_blocks_even_when_docs_reordered(tmp_path: Pat
     p2 = compiler.compile(config=cfg, system_instruction="Sys.", user_query="Q2", documents=[d2, d1])
     match = cache.match_prefix(p2)
     assert len(match.reusable_content_blocks) >= 2
+
+
+def test_sink_pinning_and_right_neighbor_continuation_preserve_inclusion_exclusion(
+    tmp_path: Path,
+) -> None:
+    compiler = CanonicalPrefixCompiler(block_size=32, min_prefix_tokens=128, trailing_window=32)
+    cfg = ModelConfig()
+    body = " ".join(f"filler_item_{i}" for i in range(180))
+    doc = DocumentRef(doc_id="handbook", text=f"{body} SPECIAL_ANCHOR_TERM continuation_payload {body}")
+    p1 = compiler.compile(config=cfg, system_instruction="Sys.", user_query="SPECIAL_ANCHOR_TERM", documents=[doc])
+    cache = ImplicitRadixCache(
+        n_kv_heads=2,
+        head_dim=32,
+        min_prefix_tokens=128,
+        trailing_window=32,
+        ssd_cache_dir=tmp_path / "sink_ssd",
+        pin_sink_blocks=1,
+        expand_right_neighbor=True,
+    )
+    raw_kv = {
+        blk.block_index: default_deterministic_kv_synthesizer(blk, 2, 32, RoPELayout.POST_ROPE)
+        for blk in p1.left_aligned_blocks
+    }
+    cache.commit_prefix(p1, raw_kv)
+    match = cache.match_prefix(p1)
+
+    # top_k_evidence=0 must remain pure compressed-only (0 promoted blocks)
+    pad_k0 = cache.fork_query(match, p1, top_k_evidence=0)
+    assert pad_k0.promoted_block_indices == ()
+
+    # top_k_evidence=2 must pin Block 0 (attention sink) AND expand top hit's right neighbor
+    pad_k2 = cache.fork_query(match, p1, top_k_evidence=2)
+    assert 0 in pad_k2.promoted_block_indices
+    top_hit = pad_k2.promoted_block_indices[0]
+    if top_hit + 1 < match.matched_blocks:
+        assert (top_hit + 1) in pad_k2.promoted_block_indices
+    bg_blocks = {bi for s in pad_k2.compressed_background for bi in s.block_indices}
+    assert bg_blocks.isdisjoint(set(pad_k2.promoted_block_indices))

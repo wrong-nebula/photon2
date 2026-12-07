@@ -310,3 +310,16 @@ def test_hf_tuple_output_tokenizer_adapter_stop_tokens_and_nucleus_sampling(tmp_
     s2 = engine.generate_tokens(compiled, max_new_tokens=5, temperature=0.8, top_p=0.9, seed=1234)
     assert s1.generated_token_ids == s2.generated_token_ids
     engine.detach()
+
+
+def test_bfloat16_weight_fingerprint_and_attach_detach() -> None:
+    """Ensure bfloat16 HuggingFace models fingerprint and attach/detach without TypeError."""
+    torch.manual_seed(11)
+    model = MiniFrozenTransformer(vocab_size=256, d_model=32, n_layers=1, n_heads=2, n_kv_heads=1)
+    model = model.to(dtype=torch.bfloat16)
+
+    fp_before = compute_model_weight_fingerprint(model)
+    handle = attach_photon2(model, freeze_base=True)
+    assert handle.weight_fingerprint == fp_before
+    detach_photon2(handle)
+    assert compute_model_weight_fingerprint(model) == fp_before

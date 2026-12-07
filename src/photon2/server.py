@@ -15,6 +15,7 @@ endpoint can be embedded in ASGI/WSGI/custom servers or tested in-process withou
 
 from __future__ import annotations
 
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -30,6 +31,7 @@ from .backends import (
     LocalPHOTONBackend,
     OpenAICompatLocalBackend,
 )
+from .dashboard import DASHBOARD_HTML
 from .prefix_compiler import AppendOnlyEvidenceLedger, CanonicalPrefixCompiler, EvidenceChunk
 from .radix_cache import ImplicitRadixCache
 from .router import HybridPHOTONRouter
@@ -255,6 +257,26 @@ class Photon2GatewayState:
         self.lock = threading.Lock()
         self.started_at = time.time()
         self._ledgers: dict[str, AppendOnlyEvidenceLedger] = {}
+        self.recent_requests: deque[dict[str, Any]] = deque(maxlen=25)
+
+    def record_recent(
+        self, endpoint: str, res: InferenceResult, warnings: tuple[str, ...]
+    ) -> None:
+        t = res.telemetry
+        self.recent_requests.append(
+            {
+                "timestamp": round(time.time(), 3),
+                "endpoint": endpoint,
+                "backend": t.backend_name,
+                "cache_tier": t.cache_tier.value,
+                "cached_tokens": t.total_cached_tokens,
+                "input_tokens": t.total_input_tokens,
+                "cache_hit_rate": round(t.cache_hit_rate, 4),
+                "ttft_ms": round(t.ttft_ms, 3),
+                "route_reason": t.route_reason,
+                "audit_warnings": list(warnings),
+            }
+        )
 
     def stats_dict(self) -> dict[str, Any]:
         s = self.router.stats
@@ -286,7 +308,9 @@ class Photon2GatewayState:
                 "misses": c.misses,
                 "vram_evictions": c.vram_evictions,
                 "ram_evictions": c.ram_evictions,
+                "reloaded_nodes_count": c.reloaded_nodes_count,
             },
+            "recent_requests": list(self.recent_requests),
         }
 
     def prometheus_metrics(self) -> str:
@@ -350,6 +374,12 @@ class Photon2GatewayApp:
         upper = method.upper()
 
         if upper == "GET":
+            if path in ("/", "/dashboard"):
+                return (
+                    int(HTTPStatus.OK),
+                    "text/html; charset=utf-8",
+                    DASHBOARD_HTML.encode("utf-8"),
+                )
             if path == "/health":
                 return _json_response(
                     {
@@ -436,6 +466,7 @@ class Photon2GatewayApp:
                 long_decode=bool(x_opts.get("long_decode", False)),
                 top_k_evidence=int(x_opts.get("top_k_evidence", 8)),
             )
+            self.state.record_recent("/v1beta/interactions", res, audit_compiled.audit_warnings)
 
         t = res.telemetry
         interaction_id = res.interaction_id or f"p2_{int(time.time() * 1000)}"
@@ -508,6 +539,7 @@ class Photon2GatewayApp:
                 long_decode=bool(x_opts.get("long_decode", False)),
                 top_k_evidence=int(x_opts.get("top_k_evidence", 8)),
             )
+            self.state.record_recent("/v1/chat/completions", res, audit_compiled.audit_warnings)
 
         t = res.telemetry
         cmpl_id = f"chatcmpl-p2-{int(time.time() * 1000)}"
@@ -593,6 +625,9 @@ class Photon2GatewayApp:
                 ledger=ledger,
                 top_k_evidence=int(body.get("top_k_evidence", 6)),
             )
+            for r in readers:
+                self.state.record_recent("/v1/fanout:worker", r, ())
+            self.state.record_recent("/v1/fanout:synth", synth, ())
 
         return _json_response(
             {

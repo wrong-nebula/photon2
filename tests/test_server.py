@@ -39,7 +39,12 @@ def test_http_gateway_all_endpoints_and_torch_backend(tmp_path: Path) -> None:
         block_size=32,
     )
 
-    # 1. GET /health
+    # 1. GET / (Live Web Telemetry Dashboard) & GET /health
+    status, ctype, html_bytes = app.dispatch("GET", "/")
+    assert status == 200
+    assert "text/html" in ctype
+    assert b"photon2" in html_bytes and b"/v1/cache/stats" in html_bytes
+
     status, health = _dispatch_json(app, "GET", "/health")
     assert status == 200
     assert health["status"] == "ok"
@@ -168,6 +173,7 @@ def test_http_gateway_all_endpoints_and_torch_backend(tmp_path: Path) -> None:
     assert stats["cloud_calls"] >= 3
     assert stats["tpm_tokens_saved_locally"] > 0
     assert stats["cache_tiers"]["ssd_used_bytes"] > 0
+    assert len(stats["recent_requests"]) >= 6
 
     status, ctype, prom_bytes = app.dispatch("GET", "/metrics")
     assert status == 200

@@ -111,3 +111,34 @@ def test_append_only_evidence_ledger_preserves_zone3_prefix() -> None:
     assert [c.chunk_id for c in delta] == ["docC#0"]
     assert [d.doc_id for d in ledger.initial_documents] == ["docA#0", "docB#1"]
     assert "Gamma newly discovered." in ledger.format_inline_delta(delta)
+
+
+def test_chatml_prompt_format_preserves_namespace_isolation_and_prefix_hashes() -> None:
+    compiler = CanonicalPrefixCompiler(
+        block_size=16, min_prefix_tokens=32, trailing_window=16, prompt_format="chatml"
+    )
+    doc = DocumentRef(doc_id="ops", text=" ".join(f"entry_{i} nominal" for i in range(60)))
+    p1 = compiler.compile(
+        config=ModelConfig(model="smollm2-135m", thinking_level="low"),
+        system_instruction="Be concise.",
+        user_query="What is entry_5?",
+        documents=[doc],
+    )
+    p2 = compiler.compile(
+        config=ModelConfig(model="smollm2-135m", thinking_level="low"),
+        system_instruction="Be concise.",
+        user_query="What is entry_40?",
+        documents=[doc],
+    )
+    p_other_cfg = compiler.compile(
+        config=ModelConfig(model="smollm2-135m", thinking_level="high"),
+        system_instruction="Be concise.",
+        user_query="What is entry_5?",
+        documents=[doc],
+    )
+    assert p1.namespace_hash == p2.namespace_hash
+    assert p1.namespace_hash != p_other_cfg.namespace_hash
+    assert p1.left_aligned_blocks[0].rolling_hash == p2.left_aligned_blocks[0].rolling_hash
+    assert p1.left_aligned_blocks[0].zone == 3
+    assert "im_start" in p1.left_aligned_blocks[0].text
+    assert "zone1_config" not in p1.left_aligned_blocks[0].text

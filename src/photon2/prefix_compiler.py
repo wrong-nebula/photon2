@@ -192,14 +192,18 @@ class CanonicalPrefixCompiler:
         min_prefix_tokens: int = DEFAULT_MIN_PREFIX_TOKENS,
         trailing_window: int = DEFAULT_TRAILING_WINDOW,
         milestone_stride: int = 4096,
+        prompt_format: str = "canonical",
     ) -> None:
         if block_size <= 0:
             raise ValueError("block_size must be positive")
+        if prompt_format not in ("canonical", "chatml"):
+            raise ValueError(f"Unsupported prompt_format: {prompt_format!r}")
         self.tokenizer: Tokenizer = tokenizer or DeterministicHashTokenizer()
         self.block_size = int(block_size)
         self.min_prefix_tokens = int(min_prefix_tokens)
         self.trailing_window = int(trailing_window)
         self.milestone_stride = max(self.block_size, int(milestone_stride))
+        self.prompt_format = prompt_format
 
     def _serialize_zone1(self, config: ModelConfig) -> str:
         payload = {
@@ -299,17 +303,22 @@ class CanonicalPrefixCompiler:
                     f"Cache-bust risk: {label}. Move volatile fields into volatile_metadata (Zone 4)."
                 )
 
+        is_chatml = self.prompt_format == "chatml"
+
         # Zone 1
         z1_text = self._serialize_zone1(config)
-        z1_tokens = self.tokenizer.encode(z1_text)
         namespace_hash = _blake2b_hex(z1_text.encode("utf-8"), digest_size=16)
+        z1_tokens = [] if is_chatml else self.tokenizer.encode(z1_text)
 
         # Zone 2
         z2_text, non_deferred_order, gemini_tools = self._serialize_zone2(tools)
-        z2_tokens = self.tokenizer.encode(z2_text)
+        z2_tokens = [] if (is_chatml and not tools) else self.tokenizer.encode(z2_text)
 
         # Zone 3: static system -> fixed-order documents -> append-only prior turns
-        sys_text = f"<|zone3_system|>{system_instruction}<|end_system|>\n"
+        if is_chatml:
+            sys_text = f"<|im_start|>system\n{system_instruction}<|im_end|>\n<|im_start|>user\n"
+        else:
+            sys_text = f"<|zone3_system|>{system_instruction}<|end_system|>\n"
         sys_tokens = self.tokenizer.encode(sys_text)
         pinned_control_plane_len = len(z1_tokens) + len(z2_tokens) + len(sys_tokens)
 
@@ -324,10 +333,18 @@ class CanonicalPrefixCompiler:
                 gemini_inputs.append(
                     {"type": "document", "uri": doc.uri, "mime_type": doc.mime_type}
                 )
-                doc_text = f"<|doc:{doc.doc_id}|>uri={doc.uri}\n{doc.text}<|/doc|>\n"
+                doc_text = (
+                    f"Document ({doc.doc_id}, uri={doc.uri}):\n{doc.text}\n\n"
+                    if is_chatml
+                    else f"<|doc:{doc.doc_id}|>uri={doc.uri}\n{doc.text}<|/doc|>\n"
+                )
             else:
                 gemini_inputs.append({"type": "text", "text": doc.text})
-                doc_text = f"<|doc:{doc.doc_id}|>{doc.text}<|/doc|>\n"
+                doc_text = (
+                    f"Document ({doc.doc_id}):\n{doc.text}\n\n"
+                    if is_chatml
+                    else f"<|doc:{doc.doc_id}|>{doc.text}<|/doc|>\n"
+                )
             z3_tokens.extend(self.tokenizer.encode(doc_text))
             milestones.add(len(z1_tokens) + len(z2_tokens) + len(z3_tokens))
 
@@ -336,7 +353,11 @@ class CanonicalPrefixCompiler:
                 warnings.append(
                     "Cache-bust risk: model/tool step has thought without signature in stateless replay."
                 )
-            step_text = self._serialize_step(step)
+            if is_chatml:
+                chat_role = "assistant" if step.role == "model" else step.role
+                step_text = f"<|im_end|>\n<|im_start|>{chat_role}\n{step.content}<|im_end|>\n<|im_start|>user\n"
+            else:
+                step_text = self._serialize_step(step)
             z3_tokens.extend(self.tokenizer.encode(step_text))
             milestones.add(len(z1_tokens) + len(z2_tokens) + len(z3_tokens))
             gemini_inputs.append({"type": "text", "text": step_text})
@@ -349,10 +370,22 @@ class CanonicalPrefixCompiler:
                     "response_schema provided with structured_json_mode=False; "
                     "toggling JSON mode later will invalidate Zone 1."
                 )
-            z4_parts.append(f"<|schema|>{_canonical_json(response_schema)}<|/schema|>\n")
+            z4_parts.append(
+                f"Response JSON schema: {_canonical_json(response_schema)}\n"
+                if is_chatml
+                else f"<|schema|>{_canonical_json(response_schema)}<|/schema|>\n"
+            )
         if volatile_metadata:
-            z4_parts.append(f"<|meta|>{_canonical_json(volatile_metadata)}<|/meta|>\n")
-        z4_parts.append(f"<|user|>{user_query}<|/user|>")
+            z4_parts.append(
+                f"Metadata: {_canonical_json(volatile_metadata)}\n"
+                if is_chatml
+                else f"<|meta|>{_canonical_json(volatile_metadata)}<|/meta|>\n"
+            )
+        z4_parts.append(
+            f"{user_query}<|im_end|>\n<|im_start|>assistant\n"
+            if is_chatml
+            else f"<|user|>{user_query}<|/user|>"
+        )
         z4_text = "".join(z4_parts)
         z4_tokens = self.tokenizer.encode(z4_text)
         gemini_inputs.append({"type": "text", "text": z4_text})
