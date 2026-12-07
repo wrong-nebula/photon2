@@ -18,8 +18,8 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 
 ### What ships today vs. roadmap
 
-- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe `k8v4`, Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with 64-bit Byte-Engram 2-hop retrieval, **Exact Log-Sum-Exp Softmax Pool + unbalanced FPS L2 K-Means** Tier 0 compaction, **training-free Layer-Selective Retrieval Tiering**, **KVA 75% Split Prefill** (bounded-VRAM chunked cold prefill), frozen PyTorch/HuggingFace attention hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE** on Apple MPS, CUDA, & CPU), portable C11 shared library + standalone **C++17 `llama.cpp`/GGML ABI bridge** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
-- **Remaining roadmap:** Wiring [`cpp/photon2_ggml_adapter.cpp`](cpp/photon2_ggml_adapter.cpp) directly into an upstream `llama.cpp` branch, native DeltaNet recurrent state hooks, and cutting the first `v0.1.0` PyPI wheel release.
+- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe `k8v4`, Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with **hybrid 64-bit Byte-Engram + in-flight Tier 0 `<q, k_summary>` semantic block routing**, **Exact Log-Sum-Exp Softmax Pool + unbalanced FPS L2 K-Means**, **training-free Layer-Selective Retrieval Tiering**, **KVA 75% Split Prefill** (`O(chunk_size)` streaming host RAM), frozen PyTorch/HuggingFace attention & recurrent hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE, and Qwen3.5 3:1 Gated DeltaNet** with seekable NVMe milestones on Apple MPS, CUDA, & CPU), portable C11 shared library + **C++17 `llama.cpp`/GGML hook, Zero-Python Byte-Engram scorer, and upstream patch** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
+- **Next up after `v0.1.0`:** Upstream `llama.cpp` PR review, 64K–128K A100/L4 multi-turn serving benchmarks, and fused CUDA/Metal SDPA kernels for Tier 0 log-mass bias.
 
 ## Who it's for
 
@@ -34,7 +34,7 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 # Optional: compile the portable C11 kernels (2.4x–7.4x faster than NumPy)
 python3 scripts/build_native.py
 
-# Run the test suite (48 tests: Python, NumPy, PyTorch, Gemma3/SmolLM3/Qwen3, KVA 75%, LSE/FPS, Layer Tiering, C11, HTTP/SSE)
+# Run the test suite (52 tests: Python, NumPy, PyTorch, Gemma3/SmolLM3/Qwen3/Qwen3.5-DeltaNet, KVA 75%, LSE/FPS, Layer Tiering, Hybrid Semantic, C11, HTTP/SSE)
 PYTHONPATH=src pytest -q
 
 # Run the 3-suite evaluation harness and microbenchmarks
@@ -96,22 +96,26 @@ PYTHONPATH=src python3 scripts/eval_pretrained_hf.py --model Qwen/Qwen3-0.6B --d
 PYTHONPATH=src python3 scripts/eval_pretrained_hf.py --model HuggingFaceTB/SmolLM2-135M-Instruct --device cpu
 ```
 
-### 2. CUDA GPU Scaling (`4K → 16K`, Google Colab Tesla T4)
+### 2. CUDA GPU Scaling (`4K → 32K`, Google Colab Tesla T4)
 
-Measured on unmodified frozen weights via Google Colab CUDA (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, native C11 kernels enabled, `46/46` tests passing):
+Measured on unmodified frozen weights via Google Colab CUDA (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, `transformers 5.24.1`, native C11 kernels enabled, `52/52` tests passing):
 
-- **Multi-architecture parity (`~1.6K` 3-needle log, `fp16`):**
+- **Multi-architecture & MSA2-inspired parity (`~1.6K` 3-needle log, `fp16`):**
   - **`Qwen/Qwen2.5-1.5B-Instruct`:** `compressed_only` collapsed to `0/3` needles (`KL = 12.23`); `fork_on_query_k4` recovered **`3/3` exact needles**, `1.00` Top-1, **`KL = 0.0023`** (`5,300×` lower KL), `0 / 14,336` Zero-Breaker violations, SHA-256 bit-identical weights.
-  - **`Qwen/Qwen3-1.7B`** *(QK-norm + non-square `o_proj`)*: `compressed_only` collapsed to `0/3` (`KL = 2.29`); `fork_on_query_k4` recovered **`3/3` exact needles**, `1.00` Top-1, **`KL = 0.0000`** (`< 5e-5`), `0 / 57,344` Zero-Breaker violations, SHA-256 bit-identical weights.
-- **Long-context 5-needle scaling (`Qwen/Qwen2.5-1.5B-Instruct`, `2,944 MB` weights, KVA 75% cold → warm `fork_k8`):**
+  - **`Qwen/Qwen3-1.7B`** *(28L QK-norm, true post-`</think>` answer tokens)*:
+    - `k0` compressed-only answer cosine jumped **`-0.258 → +0.514`** (`AnsKL 19.42 → 15.86`) with `lse_probe` at zero extra VRAM.
+    - **`k8` Layer-Selective Tiering (`7/28` critical layers, `nc=1`)** cut promoted raw `k8v4` transfers by **`50.8%`** while preserving **`3/3` exact needles**, **`1.00` Top-1**, and **`AnsKL = 0.0049`** (`0.0055` with `+LSE_Probe`, `0` Zero-Breaker violations, SHA-256 bit-identical weights).
+    - On paraphrased queries, **Hybrid Lexical + In-Flight Tier 0 Semantic Routing (`lex4 + sem4`)** cut answer-token KL by **`48.9%`** (`0.9488 → 0.4849`, `cos 0.9706 → 0.9746`).
+- **Long-context 5-needle scaling (`Qwen/Qwen2.5-1.5B-Instruct`, `KVA 75%` streaming cold commit → Warm Uniform vs Warm Layer-Tiered `25%` `fork_k8`, `0` Zero-Breaker violations, `1.00` block recall):**
 
-| Context | Full-KV TTFT | Warm `fork_k8` TTFT | Speedup | Dynamic VRAM (Full vs Warm) | Needles | KL (nats) | Tier 0 VRAM / Tier 2 `k8v4` |
+| Context | Full-KV TTFT (Dyn VRAM) | KVA 75% Cold VRAM | Warm Uniform `k8` | **Warm Tiered `k8` (`KV -52%`)** | **Speedup vs Full** | **Needles (Tiered)** | Tier 0 VRAM / Tier 2 `k8v4` |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **4K** (`4,093` tok) | 771.8 ms | **356.8 ms** | **2.2×** | +386.9 MB vs **+61.8 MB** | **5/5** | 0.0713 | 1.72 MB (`64.9×`) / 44.8 MB (`2.50×`) |
-| **8K** (`8,184` tok) | 1,867.5 ms | **344.6 ms** | **5.4×** | +753.1 MB vs **+115.8 MB** | **5/5** | 0.0670 | 3.47 MB (`64.4×`) / 90.3 MB (`2.48×`) |
-| **16K** (`16,365` tok) | 5,638.8 ms | **334.6 ms** | **16.9×** | +1,497.2 MB vs **+61.4 MB (24.4× less)** | **5/5** | 0.0823 | 6.98 MB (`64.1×`) / 181.3 MB (`2.47×`) |
+| **4K** (`3,772` tok) | 685.2 ms (+240.4 MB) | +63.1 MB | 233.3 ms (KL 1.06) | **161.8 ms** (+25.5 MB, KL **0.44**) | **4.2×** | **5/5** | 3.23 MB / 41.95 MB |
+| **8K** (`7,892` tok) | 1,669.9 ms (+502.4 MB) | +128.9 MB | 195.6 ms (KL 0.74) | **161.0 ms** (+25.0 MB, KL **0.33**) | **10.4×** | 4/5 | 6.73 MB / 87.46 MB |
+| **16K** (`16,093` tok) | 4,574.3 ms (+1,027.0 MB) | +257.6 MB | 644.4 ms (KL 0.65) | **203.5 ms** (+26.2 MB, KL **0.49**) | **22.5×** | 4/5 | 13.76 MB / 178.84 MB |
+| **32K** (`32,453` tok) | 16,087.2 ms (+2,062.8 MB) | **+517.9 MB (4.0×↓)** | 3,533.4 ms (KL 1.76) | **285.1 ms** (**+25.7 MB**, KL **0.62**) | **56.4×** | **5/5** | **27.85 MB** / 361.94 MB |
 
-As context quadrupled from `4K` to `16K`, Full-KV latency climbed `7.3×` (`772 → 5,639 ms`) while warm Fork-on-Query stayed flat around **`~340 ms`** (`96.6%` skipped at 16K, `0 / 3,584` Zero-Breaker violations, `1.00` block recall, `~2,807` estimated concurrent 16K sessions per 24 GB GPU vs `43` for Full-KV).
+At **`32K`** on a free 15 GB Tesla T4, streaming KVA 75% commits all `32,453` tokens in `O(chunk_size)` host RAM using **4.0× less cold VRAM** than Full-KV, and **Layer-Selective Warm Fork-on-Query (`25%` critical layers, `KV -52%`)** runs **`56.4×` faster than Full-KV** (`16,087 → 285 ms`), **`12.4×` faster than uniform `fork_k8`** (`3,533 → 285 ms`), uses **`80.3×` less dynamic VRAM** (`+25.7 MB` vs `+2,062.8 MB`), recovers **`5/5` exact needles**, and cuts KL **`2.8×`** vs uniform (`1.76 → 0.62`). Reproduce with [`scripts/run_colab_msa2_32k_eval.py`](scripts/run_colab_msa2_32k_eval.py).
 
 ### 3. Local Proxy Path (`mlx_lm.server` → `OpenAICompatLocalBackend`)
 
@@ -139,7 +143,8 @@ Using the same append-only 4-zone prefix layout across local and cloud turns (`p
 | [`SPEC.md`](SPEC.md) | Formal IPC-PHOTON v1 open specification |
 | [`include/photon2_cache_abi.h`](include/photon2_cache_abi.h) | Portable C11 ABI for `llama.cpp` / GGML / Rust backends |
 | [`csrc/photon2_core.c`](csrc/photon2_core.c) | Zero-dependency C11 kernels (`k8v4`, Pre-RoPE, Zero-Breaker Semigroup, 64-bit hash) |
-| [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML ABI adapter, CMake build, and standalone C++ tests |
+| [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML hook, Zero-Python Byte-Engram scorer, upstream patch & apply script, and CTest suites |
+| [`src/photon2/recurrent.py`](src/photon2/recurrent.py) | Native Gated DeltaNet / `Qwen3_5GatedDeltaNet` hooks with seekable `(conv_state, recurrent_state)` NVMe milestones |
 | [`notebooks/photon2_colab_32k_eval.ipynb`](notebooks/photon2_colab_32k_eval.ipynb) | Turnkey Google Colab T4/L4/A100 notebook (`Gemma 3`, `SmolLM3`, `Qwen3`, `8K–128K` scaling) |
 | [`src/photon2/prefix_compiler.py`](src/photon2/prefix_compiler.py) | 4-Zone Prefix Compiler (`canonical` + `chatml`), Cache-Bust Auditor, Append-Only Ledger |
 | [`src/photon2/byte_engram.py`](src/photon2/byte_engram.py) | O(1)-forkable 64-bit UTF-8 Byte-Engram Index (2-hop bridge, proximity synergy, rescue) |

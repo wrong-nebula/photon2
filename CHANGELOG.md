@@ -26,3 +26,9 @@ First public release of **`photon2`** — a clean-room Apache-2.0 reference impl
   - Zero-dependency C11 shared library (`2.4×–7.4×` faster than NumPy) + C++17 `libphoton2_ggml` ABI adapter, strided GGML KV tensor hook, C++ 64-bit Byte-Engram block selector, `kq_mask` log-mass bias injection, layer-selective tiering, and upstream `llama.cpp` patch + apply script.
 - **Hybrid Router, HTTP/SSE Gateway & Live Telemetry Dashboard ([`router.py`](src/photon2/router.py), [`server.py`](src/photon2/server.py), [`dashboard.py`](src/photon2/dashboard.py)):**
   - Drop-in Gemini 4 Interactions (`/v1beta/interactions`), OpenAI Chat (`/v1/chat/completions`), parallel fan-out (`/v1/fanout`), Cache-Bust Auditor (`/v1/audit`), Prometheus metrics (`/metrics`), and live dashboard (`GET /`).
+
+### Verified Headline Benchmarks (`v0.1.0`)
+
+- **32K CUDA Scaling (Google Colab Tesla T4, `Qwen2.5-1.5B-Instruct`, `32,453` tok):** Streaming KVA 75% cold commit uses **4.0× less VRAM** (`+517.9 MB` vs `+2,062.8 MB`), and **Layer-Selective Warm Fork-on-Query (`25%` critical layers, `KV -52%`)** achieves **`285.1 ms` TTFT** (**`56.4×` faster than Full-KV `16,087 ms`**, **`12.4×` faster than uniform `fork_k8`**), **`80.3×` less dynamic VRAM** (`+25.7 MB` vs `+2,062.8 MB`), **`5/5` exact needles**, and `0` Zero-Breaker violations.
+- **Qwen3-1.7B CUDA (28L QK-Norm):** Layer-Selective `k8` cuts promoted raw `k8v4` transfers by **`50.8%`** with **`3/3` needles**, **`1.00` Top-1**, and `AnsKL = 0.0049`; Hybrid Lexical + Semantic routing cuts paraphrased query KL by **`48.9%`** (`0.9488 → 0.4849`).
+- **Verification:** `52/52` Python/PyTorch/HF tests + `9/9` C++17 `llama.cpp`/GGML suites (0 warnings under `-Werror`, ASan/UBSan & TSan clean).

@@ -190,7 +190,7 @@ def main() -> None:
     ]
     with tempfile.TemporaryDirectory() as td:
         eng, tok = load_hf_photon_engine(
-            "Qwen/Qwen3-1.7B", device=device, dtype=dtype,
+            "Qwen/Qwen3-1.7B", device=device, torch_dtype=dtype,
             ssd_cache_dir=Path(td) / "probe", min_prefix_tokens=512, trailing_window=128,
         )
         model = eng.model
@@ -322,7 +322,7 @@ def main() -> None:
     print(f"\n================ SUITE 2: Qwen/Qwen2.5-1.5B-Instruct Scaling {ctx_lengths} ================", flush=True)
     with tempfile.TemporaryDirectory() as td:
         eng, tok = load_hf_photon_engine(
-            "Qwen/Qwen2.5-1.5B-Instruct", device=device, dtype=dtype,
+            "Qwen/Qwen2.5-1.5B-Instruct", device=device, torch_dtype=dtype,
             ssd_cache_dir=Path(td) / "probe2", min_prefix_tokens=512, trailing_window=128,
         )
         model = eng.model
