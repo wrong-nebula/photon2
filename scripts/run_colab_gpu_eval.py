@@ -7,6 +7,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,12 @@ import time
 
 
 def main() -> None:
+    # Avoid 10s Colab UI vault timeouts when running headless via `colab run`
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     repo_dir = Path("/content/photon2")
     if not repo_dir.exists():
         subprocess.run(

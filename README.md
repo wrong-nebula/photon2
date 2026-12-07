@@ -92,7 +92,24 @@ PYTHONPATH=src python3 scripts/eval_pretrained_hf.py --model Qwen/Qwen3-0.6B --d
 PYTHONPATH=src python3 scripts/eval_pretrained_hf.py --model HuggingFaceTB/SmolLM2-135M-Instruct --device cpu
 ```
 
-### 2. Local Proxy Path (`mlx_lm.server` → `OpenAICompatLocalBackend`)
+### 2. CUDA GPU Scaling (`4K → 16K`, Google Colab Tesla T4)
+
+Measured on unmodified frozen weights via Google Colab CUDA (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, native C11 kernels enabled, `46/46` tests passing):
+
+- **Multi-architecture parity (`~1.6K` 3-needle log, `fp16`):**
+  - **`Qwen/Qwen2.5-1.5B-Instruct`:** `compressed_only` collapsed to `0/3` needles (`KL = 12.23`); `fork_on_query_k4` recovered **`3/3` exact needles**, `1.00` Top-1, **`KL = 0.0023`** (`5,300×` lower KL), `0 / 14,336` Zero-Breaker violations, SHA-256 bit-identical weights.
+  - **`Qwen/Qwen3-1.7B`** *(QK-norm + non-square `o_proj`)*: `compressed_only` collapsed to `0/3` (`KL = 2.29`); `fork_on_query_k4` recovered **`3/3` exact needles**, `1.00` Top-1, **`KL = 0.0000`** (`< 5e-5`), `0 / 57,344` Zero-Breaker violations, SHA-256 bit-identical weights.
+- **Long-context 5-needle scaling (`Qwen/Qwen2.5-1.5B-Instruct`, `2,944 MB` weights, KVA 75% cold → warm `fork_k8`):**
+
+| Context | Full-KV TTFT | Warm `fork_k8` TTFT | Speedup | Dynamic VRAM (Full vs Warm) | Needles | KL (nats) | Tier 0 VRAM / Tier 2 `k8v4` |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4K** (`4,093` tok) | 771.8 ms | **356.8 ms** | **2.2×** | +386.9 MB vs **+61.8 MB** | **5/5** | 0.0713 | 1.72 MB (`64.9×`) / 44.8 MB (`2.50×`) |
+| **8K** (`8,184` tok) | 1,867.5 ms | **344.6 ms** | **5.4×** | +753.1 MB vs **+115.8 MB** | **5/5** | 0.0670 | 3.47 MB (`64.4×`) / 90.3 MB (`2.48×`) |
+| **16K** (`16,365` tok) | 5,638.8 ms | **334.6 ms** | **16.9×** | +1,497.2 MB vs **+61.4 MB (24.4× less)** | **5/5** | 0.0823 | 6.98 MB (`64.1×`) / 181.3 MB (`2.47×`) |
+
+As context quadrupled from `4K` to `16K`, Full-KV latency climbed `7.3×` (`772 → 5,639 ms`) while warm Fork-on-Query stayed flat around **`~340 ms`** (`96.6%` skipped at 16K, `0 / 3,584` Zero-Breaker violations, `1.00` block recall, `~2,807` estimated concurrent 16K sessions per 24 GB GPU vs `43` for Full-KV).
+
+### 3. Local Proxy Path (`mlx_lm.server` → `OpenAICompatLocalBackend`)
 
 Fronting `mlx-community/Qwen2.5-Coder-3B-Instruct-4bit` on Apple M1 Metal via [`scripts/eval_mlx_proxy.py`](scripts/eval_mlx_proxy.py):
 

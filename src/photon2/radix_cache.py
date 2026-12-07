@@ -564,6 +564,7 @@ class ImplicitRadixCache:
         *,
         recurrent_milestones: Mapping[int, np.ndarray] | None = None,
         now: float | None = None,
+        save_manifest: bool = True,
     ) -> RadixPrefixNode | None:
         """Commit left-aligned blocks of a prompt into the 3-tier Implicit Radix Cache.
 
@@ -676,7 +677,7 @@ class ImplicitRadixCache:
                 cur = node
                 committed_any = True
 
-            if committed_any:
+            if committed_any and save_manifest:
                 self.save_manifest()
             return cur
 

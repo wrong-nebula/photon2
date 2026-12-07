@@ -1144,7 +1144,10 @@ class Photon2TorchEngine:
         self.handle.set_context(ctx)
         prior_swa = self._seed_swa_from_match(compiled, match, ctx)
 
-        accumulated_raw_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        # Keep only a tiny 4-block sample in host RAM for Zero-Breaker auditing while
+        # streaming every chunk's raw blocks directly to k8v4 NVMe (O(chunk_size) host RAM!).
+        audit_sample_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        committed_any_chunk = False
         pending_leaves: list[SemigroupSummary] = []
         fanout = self.cache.superblock_fanout
         model_dtype = next(self.model.parameters()).dtype
@@ -1167,9 +1170,11 @@ class Photon2TorchEngine:
             chunk_blocks = self._extract_captured_blocks(
                 compiled, match, ctx, chunk_start_tok=chunk_abs
             )
+            ctx.capture_kv_by_layer.clear()
             for blk_idx in sorted(chunk_blocks.keys()):
                 kb, vb = chunk_blocks[blk_idx]
-                accumulated_raw_kv[blk_idx] = (kb, vb)
+                if len(audit_sample_kv) < 4:
+                    audit_sample_kv[blk_idx] = (kb, vb)
                 if self.rope_layout == RoPELayout.PRE_ROPE:
                     blk = compiled.left_aligned_blocks[blk_idx]
                     kb_rot = apply_rope(
@@ -1200,6 +1205,12 @@ class Photon2TorchEngine:
                         ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
                         pending_leaves.clear()
 
+            # Stream this chunk straight to Tier 2 k8v4 NVMe and drop host float32 buffers immediately
+            if chunk_blocks and compiled.total_tokens >= self.cache.min_prefix_tokens:
+                self.cache.commit_prefix(compiled, chunk_blocks, save_manifest=False)
+                committed_any_chunk = True
+            chunk_blocks.clear()
+
         if pending_leaves:
             ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
             pending_leaves.clear()
@@ -1222,10 +1233,36 @@ class Photon2TorchEngine:
         tail_blocks = self._extract_captured_blocks(
             compiled, match, ctx, chunk_start_tok=tail_abs
         )
-        accumulated_raw_kv.update(tail_blocks)
-        zb_v, zb_c = self._commit_raw_blocks_and_audit(
-            compiled, accumulated_raw_kv, ctx, audit_breakers=audit_breakers
-        )
+        ctx.capture_kv_by_layer.clear()
+        if tail_blocks and compiled.total_tokens >= self.cache.min_prefix_tokens:
+            self.cache.commit_prefix(compiled, tail_blocks, save_manifest=True)
+        elif committed_any_chunk:
+            self.cache.save_manifest()
+
+        for blk_idx, pair in tail_blocks.items():
+            if len(audit_sample_kv) < 4:
+                audit_sample_kv[blk_idx] = pair
+
+        zb_v = 0
+        zb_c = 0
+        if audit_breakers and audit_sample_kv and len(ctx.capture_q_by_layer) == self.handle.n_layers:
+            q_per_kv_list: list[np.ndarray] = []
+            for l in range(self.handle.n_layers):
+                q_l = ctx.capture_q_by_layer[l]
+                q_per_kv_list.append(q_l.reshape(h_kv, -1, q_l.shape[-1]))
+            q_stacked = np.concatenate(q_per_kv_list, axis=0)
+            for blk_idx, (kb, vb) in list(audit_sample_kv.items())[:4]:
+                if self.rope_layout == RoPELayout.PRE_ROPE:
+                    blk = compiled.left_aligned_blocks[blk_idx]
+                    kb_rot = apply_rope(
+                        kb, np.arange(blk.start_token, blk.end_token, dtype=np.float32)
+                    )
+                else:
+                    kb_rot = kb
+                leaf_sum = compact_leaf_block(kb_rot, vb, block_index=blk_idx)
+                v_cnt, c_cnt = audit_zero_breaker(leaf_sum, kb_rot, q_stacked[:, -16:, :])
+                zb_v += v_cnt
+                zb_c += c_cnt
         return logits, ctx, zb_v, zb_c, split_rel
 
     @torch.no_grad()
