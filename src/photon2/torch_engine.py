@@ -43,6 +43,14 @@ from .types import (
 )
 
 
+def _sync_device(device: torch.device) -> None:
+    """Synchronize asynchronous accelerators (MPS/CUDA) before reading wall-clock timers."""
+    if device.type == "mps" and hasattr(torch, "mps"):
+        torch.mps.synchronize()
+    elif device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+
 def _torch_apply_rope(x: torch.Tensor, positions: torch.Tensor, theta_base: float = 10000.0) -> torch.Tensor:
     """Apply rotary position embeddings to `(B, H, T, D)` float/bf16 tensor."""
     d = x.shape[-1]
@@ -412,21 +420,29 @@ class Photon2AttentionProxy(nn.Module):
         device = hidden_states.device
 
         # Compute exact projections using 100% frozen base weights
-        q = (
-            self.wrapped.q_proj(hidden_states)
-            .view(bsz, seq_len, self.n_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        k_pre = (
-            self.wrapped.k_proj(hidden_states)
-            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        v = (
-            self.wrapped.v_proj(hidden_states)
-            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
-            .transpose(1, 2)
-        )
+        q = self.wrapped.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim)
+        k_pre = self.wrapped.k_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+        v = self.wrapped.v_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+
+        # Apply optional pre-RoPE QK-Norm (e.g. Qwen3 / Gemma3 per-head RMSNorm or flat QK-Norm)
+        q_norm = getattr(self.wrapped, "q_norm", None)
+        if q_norm is not None:
+            q_w = getattr(q_norm, "weight", None)
+            if q_w is not None and int(q_w.shape[0]) != self.head_dim:
+                q = q_norm(q.reshape(bsz, seq_len, -1)).view(bsz, seq_len, self.n_heads, self.head_dim)
+            else:
+                q = q_norm(q)
+        k_norm = getattr(self.wrapped, "k_norm", None)
+        if k_norm is not None:
+            k_w = getattr(k_norm, "weight", None)
+            if k_w is not None and int(k_w.shape[0]) != self.head_dim:
+                k_pre = k_norm(k_pre.reshape(bsz, seq_len, -1)).view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            else:
+                k_pre = k_norm(k_pre)
+
+        q = q.transpose(1, 2)
+        k_pre = k_pre.transpose(1, 2)
+        v = v.transpose(1, 2)
 
         # Prefer exact HF-supplied `position_embeddings=(cos, sin)` when available (transformers 5.x)
         if position_embeddings is not None and ctx.rope_layout != RoPELayout.NOPE:
@@ -495,7 +511,7 @@ class Photon2AttentionProxy(nn.Module):
         )
         ctx.mass_stats_by_layer[self.layer_idx] = mass_stats
 
-        merged = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+        merged = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_heads * self.head_dim)
         proj = self.wrapped.o_proj(merged)
         if self.hf_tuple_output:
             return proj, None
@@ -643,10 +659,11 @@ def _sample_next_token(
     top_p: float = 1.0,
     generator: torch.Generator | None = None,
 ) -> int:
-    """Greedy (temperature <= 0) or nucleus (top-p) sampling."""
+    """Greedy (temperature <= 0) or nucleus (top-p) sampling (CPU-generator safe for MPS/CUDA)."""
     if temperature <= 0.0:
         return int(torch.argmax(logits_1d).item())
-    scaled = logits_1d.float() / float(temperature)
+    # Sample on CPU so a deterministic CPU `torch.Generator` works identically on CPU, MPS, and CUDA.
+    scaled = logits_1d.detach().float().cpu() / float(temperature)
     probs = F.softmax(scaled, dim=-1)
     if 0.0 < top_p < 1.0:
         sorted_probs, sorted_idx = torch.sort(probs, descending=True)
@@ -805,6 +822,7 @@ class Photon2TorchEngine:
         audit_breakers: bool = True,
     ) -> TorchForwardReport:
         """Run one real frozen-model prefill/forward pass backed by the 3-Tier Radix Cache."""
+        _sync_device(self.device)
         t0 = time.perf_counter()
         match: RadixMatchResult = self.cache.match_prefix(compiled)
         start_tok = match.matched_tokens
@@ -843,6 +861,7 @@ class Photon2TorchEngine:
         if scratchpad is not None:
             scratchpad.release()
 
+        _sync_device(self.device)
         ttft_ms = (time.perf_counter() - t0) * 1000.0
         telemetry = UsageTelemetry(
             total_input_tokens=compiled.total_tokens,
@@ -895,6 +914,7 @@ class Photon2TorchEngine:
         if seed is not None:
             gen.manual_seed(int(seed))
 
+        _sync_device(self.device)
         t0 = time.perf_counter()
         match: RadixMatchResult = self.cache.match_prefix(compiled)
         start_tok = match.matched_tokens
@@ -925,6 +945,7 @@ class Photon2TorchEngine:
         try:
             # Step 0: prefill uncached suffix and seed active_kv_by_layer
             logits = self._call_model(prefill_ids, position_offset=start_tok)
+            _sync_device(self.device)
             ttft_ms = (time.perf_counter() - t0) * 1000.0
             zb_violations, zb_checks = self._commit_and_audit(
                 compiled, match, ctx, start_tok=start_tok, audit_breakers=audit_breakers

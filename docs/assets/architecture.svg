@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920.0 674.0" width="920" height="674" role="img" aria-label="photon2 — IPC-PHOTON v1 System Architecture">
+  <title>photon2 — IPC-PHOTON v1 System Architecture</title>
+  <desc>Four-layer IPC-PHOTON v1 architecture: CanonicalPrefixCompiler, 3-Tier ImplicitRadixCache, Fork-on-Query CoW Scratchpad, and HybridPHOTONRouter &amp; Gateway.</desc>
+  <rect x="0.5" y="0.5" width="919.0" height="673.0" rx="8" fill="#0a0a0a" stroke="#262626" stroke-width="1"/>
+  <rect x="27.10" y="27.00" width="865.80" height="140.00" fill="#0d0d0d"/>
+  <rect x="42.70" y="67.00" width="156.00" height="60.00" fill="#121212"/>
+  <rect x="222.10" y="67.00" width="187.20" height="60.00" fill="#121212"/>
+  <rect x="432.70" y="67.00" width="241.80" height="60.00" fill="#121212"/>
+  <rect x="697.90" y="67.00" width="179.40" height="60.00" fill="#121212"/>
+  <rect x="27.10" y="207.00" width="865.80" height="140.00" fill="#0d0d0d"/>
+  <rect x="42.70" y="247.00" width="265.20" height="80.00" fill="#121212"/>
+  <rect x="331.30" y="247.00" width="257.40" height="80.00" fill="#121212"/>
+  <rect x="612.10" y="247.00" width="265.20" height="80.00" fill="#121212"/>
+  <rect x="27.10" y="387.00" width="865.80" height="120.00" fill="#0d0d0d"/>
+  <rect x="42.70" y="427.00" width="187.20" height="60.00" fill="#121212"/>
+  <rect x="253.30" y="427.00" width="187.20" height="60.00" fill="#121212"/>
+  <rect x="463.90" y="427.00" width="195.00" height="60.00" fill="#121212"/>
+  <rect x="682.30" y="427.00" width="195.00" height="60.00" fill="#121212"/>
+  <rect x="27.10" y="547.00" width="865.80" height="100.00" fill="#0d0d0d"/>
+  <path d="M42.70,67.00H50.50 M136.30,67.00H198.70 M222.10,67.00H229.90 M362.50,67.00H409.30 M432.70,67.00H440.50 M627.70,67.00H674.50 M697.90,67.00H705.70 M853.90,67.00H877.30 M42.70,127.00H198.70 M222.10,127.00H409.30 M432.70,127.00H674.50 M697.90,127.00H877.30 M42.70,247.00H50.50 M198.70,247.00H245.50 M300.10,247.00H307.90 M331.30,247.00H339.10 M471.70,247.00H510.70 M580.90,247.00H588.70 M612.10,247.00H619.90 M760.30,247.00H814.90 M869.50,247.00H877.30 M42.70,327.00H307.90 M331.30,327.00H588.70 M612.10,327.00H877.30 M42.70,427.00H50.50 M214.30,427.00H229.90 M253.30,427.00H261.10 M409.30,427.00H440.50 M463.90,427.00H471.70 M651.10,427.00H658.90 M682.30,427.00H690.10 M799.30,427.00H877.30 M42.70,487.00H229.90 M253.30,487.00H440.50 M463.90,487.00H658.90 M682.30,487.00H877.30 M42.70,67.00V127.00 M42.70,247.00V327.00 M42.70,427.00V487.00 M198.70,67.00V127.00 M222.10,67.00V127.00 M229.90,427.00V487.00 M253.30,427.00V487.00 M307.90,247.00V327.00 M323.50,567.00V627.00 M331.30,247.00V327.00 M409.30,67.00V127.00 M432.70,67.00V127.00 M440.50,427.00V487.00 M463.90,427.00V487.00 M588.70,247.00V327.00 M612.10,247.00V327.00 M612.10,567.00V627.00 M658.90,427.00V487.00 M674.50,67.00V127.00 M682.30,427.00V487.00 M697.90,67.00V127.00 M877.30,67.00V127.00 M877.30,247.00V327.00 M877.30,427.00V487.00" fill="none" stroke="#262626" stroke-width="1.15" stroke-linecap="square"/>
+  <path d="M27.10,27.00H34.90 M276.70,27.00H580.90 M885.10,27.00H892.90 M27.10,167.00H892.90 M27.10,207.00H34.90 M292.30,207.00H604.30 M885.10,207.00H892.90 M27.10,347.00H892.90 M27.10,387.00H34.90 M315.70,387.00H580.90 M885.10,387.00H892.90 M27.10,507.00H892.90 M27.10,547.00H34.90 M315.70,547.00H604.30 M885.10,547.00H892.90 M27.10,647.00H892.90 M27.10,27.00V167.00 M27.10,207.00V347.00 M27.10,387.00V507.00 M27.10,547.00V647.00 M892.90,27.00V167.00 M892.90,207.00V347.00 M892.90,387.00V507.00 M892.90,547.00V647.00" fill="none" stroke="#3f3f46" stroke-width="1.15" stroke-linecap="square"/>
+  <line x1="206.50" y1="87.00" x2="215.60" y2="87.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="220.60,87.00 215.00,83.70 215.00,90.30" fill="#3f3f46"/>
+  <line x1="417.10" y1="87.00" x2="426.20" y2="87.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="431.20,87.00 425.60,83.70 425.60,90.30" fill="#3f3f46"/>
+  <line x1="682.30" y1="87.00" x2="691.40" y2="87.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="696.40,87.00 690.80,83.70 690.80,90.30" fill="#3f3f46"/>
+  <polygon points="48.20,143.50 53.70,147.00 48.20,150.50" fill="#4ade80"/>
+  <line x1="456.10" y1="167.00" x2="456.10" y2="200.30" stroke="#4ade80" stroke-width="1.2"/>
+  <polygon points="456.10,205.50 452.60,199.70 459.60,199.70" fill="#4ade80"/>
+  <line x1="315.70" y1="287.00" x2="324.80" y2="287.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="329.80,287.00 324.20,283.70 324.20,290.30" fill="#3f3f46"/>
+  <line x1="596.50" y1="287.00" x2="605.60" y2="287.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="610.60,287.00 605.00,283.70 605.00,290.30" fill="#3f3f46"/>
+  <line x1="456.10" y1="347.00" x2="456.10" y2="380.30" stroke="#4ade80" stroke-width="1.2"/>
+  <polygon points="456.10,385.50 452.60,379.70 459.60,379.70" fill="#4ade80"/>
+  <line x1="237.70" y1="447.00" x2="246.80" y2="447.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="251.80,447.00 246.20,443.70 246.20,450.30" fill="#3f3f46"/>
+  <line x1="448.30" y1="447.00" x2="457.40" y2="447.00" stroke="#3f3f46" stroke-width="1.2"/>
+  <polygon points="462.40,447.00 456.80,443.70 456.80,450.30" fill="#3f3f46"/>
+  <line x1="666.70" y1="447.00" x2="675.80" y2="447.00" stroke="#4ade80" stroke-width="1.2"/>
+  <polygon points="680.80,447.00 675.20,443.70 675.20,450.30" fill="#4ade80"/>
+  <line x1="456.10" y1="507.00" x2="456.10" y2="540.30" stroke="#4ade80" stroke-width="1.2"/>
+  <polygon points="456.10,545.50 452.60,539.70 459.60,539.70" fill="#4ade80"/>
+  <polygon points="48.20,583.50 53.70,587.00 48.20,590.50" fill="#4ade80"/>
+  <polygon points="336.80,583.50 342.30,587.00 336.80,590.50" fill="#4ade80"/>
+  <polygon points="625.40,583.50 630.90,587.00 625.40,590.50" fill="#4ade80"/>
+  <g font-family="&#x27;OpenMono&#x27;, &#x27;Open Mono&#x27;, ui-monospace, &#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, Consolas, monospace" font-size="13.0">
+    <text x="38.80" y="31.42" fill="#4ade80" font-weight="600">[L1]</text>
+    <text x="78.74" y="31.42" fill="#ffffff" font-weight="600">CanonicalPrefixCompiler</text>
+    <text x="873.40" y="30.91" fill="#71717a" font-size="11.5" text-anchor="end">Static -&gt; Volatile · Gemini 4 Isomorphic</text>
+    <text x="54.40" y="71.08" fill="#a1a1aa" font-size="12.0" font-weight="600">Z1</text>
+    <text x="77.03" y="71.08" fill="#ffffff" font-size="12.0" font-weight="600">Config</text>
+    <text x="54.40" y="91.08" fill="#d4d4d8" font-size="12.0">thinking_level</text>
+    <text x="54.40" y="110.91" fill="#71717a" font-size="11.5">root namespace</text>
+    <text x="233.80" y="71.08" fill="#a1a1aa" font-size="12.0" font-weight="600">Z2</text>
+    <text x="256.43" y="71.08" fill="#ffffff" font-size="12.0" font-weight="600">Sorted Tools</text>
+    <text x="233.80" y="91.08" fill="#d4d4d8" font-size="12.0">defer_loading + MCP</text>
+    <text x="233.80" y="110.91" fill="#71717a" font-size="11.5">pinned uncompressed</text>
+    <text x="444.40" y="71.08" fill="#4ade80" font-size="12.0" font-weight="600">Z3</text>
+    <text x="467.03" y="71.08" fill="#ffffff" font-size="12.0" font-weight="600">Static System + Docs</text>
+    <text x="444.40" y="91.08" fill="#d4d4d8" font-size="12.0">canonical docs + ledger</text>
+    <text x="444.40" y="110.91" fill="#4ade80" font-size="11.5">append-only, immutable</text>
+    <text x="709.60" y="71.08" fill="#a1a1aa" font-size="12.0" font-weight="600">Z4</text>
+    <text x="732.23" y="71.08" fill="#ffffff" font-size="12.0" font-weight="600">Volatile Query</text>
+    <text x="709.60" y="91.08" fill="#d4d4d8" font-size="12.0">active query + schema</text>
+    <text x="709.60" y="110.91" fill="#a1a1aa" font-size="11.5">recomputed fresh tail</text>
+    <text x="62.20" y="150.91" fill="#d4d4d8" font-size="11.5">Strict left-aligned chunking (offset 0)</text>
+    <text x="389.80" y="150.91" fill="#52525b" font-size="11.5">·</text>
+    <text x="413.20" y="150.91" fill="#71717a" font-size="11.5">Floor:</text>
+    <text x="467.80" y="150.91" fill="#ffffff" font-size="11.5" font-weight="600">4,096 tok</text>
+    <text x="553.60" y="150.91" fill="#52525b" font-size="11.5">·</text>
+    <text x="577.00" y="150.91" fill="#71717a" font-size="11.5">Trailing window:</text>
+    <text x="709.60" y="150.91" fill="#4ade80" font-size="11.5" font-weight="600">2,050 tok</text>
+    <text x="475.60" y="190.91" fill="#71717a" font-size="11.5">rolling BLAKE2b-128 block hashes (immutable radix chain)</text>
+    <text x="38.80" y="211.42" fill="#4ade80" font-weight="600">[L2]</text>
+    <text x="78.74" y="211.42" fill="#ffffff" font-weight="600">3-Tier ImplicitRadixCache</text>
+    <text x="873.40" y="210.91" fill="#71717a" font-size="11.5" text-anchor="end">Read-Only Tree · VRAM -&gt; RAM -&gt; NVMe</text>
+    <text x="54.40" y="251.08" fill="#4ade80" font-size="12.0" font-weight="600">T0</text>
+    <text x="77.03" y="251.08" fill="#ffffff" font-size="12.0" font-weight="600">VRAM Semigroup</text>
+    <text x="288.40" y="250.91" fill="#4ade80" font-size="11.5" text-anchor="end">~300x</text>
+    <text x="54.40" y="270.91" fill="#d4d4d8" font-size="11.5">Zero-Breaker Convex Hull</text>
+    <text x="54.40" y="290.91" fill="#4ade80" font-size="11.5">Causal Welford  Δ_DC = 0</text>
+    <text x="54.40" y="310.91" fill="#71717a" font-size="11.5">Mass-conserving + pinned sinks</text>
+    <text x="343.00" y="251.08" fill="#ffffff" font-size="12.0" font-weight="600">T1</text>
+    <text x="365.63" y="251.08" fill="#ffffff" font-size="12.0" font-weight="600">RAM Hot Tier</text>
+    <text x="569.20" y="250.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">24h TTL</text>
+    <text x="343.00" y="270.91" fill="#d4d4d8" font-size="11.5">Evicted compressed prefixes</text>
+    <text x="343.00" y="290.91" fill="#ffffff" font-size="11.5">64-bit Byte-Engram postings</text>
+    <text x="343.00" y="310.91" fill="#71717a" font-size="11.5">Seekable recurrent milestones</text>
+    <text x="623.80" y="251.08" fill="#a1a1aa" font-size="12.0" font-weight="600">T2</text>
+    <text x="646.43" y="251.08" fill="#ffffff" font-size="12.0" font-weight="600">NVMe SSD Cold</text>
+    <text x="857.80" y="250.91" fill="#4ade80" font-size="11.5" text-anchor="end">2.46x</text>
+    <text x="623.80" y="270.91" fill="#d4d4d8" font-size="11.5">AES-256-GCM encrypted blocks</text>
+    <text x="623.80" y="290.91" fill="#ffffff" font-size="11.5">Asymmetric k8v4 (INT8-K/INT4-V)</text>
+    <text x="623.80" y="310.91" fill="#71717a" font-size="11.5">Pre-RoPE order-free reuse</text>
+    <text x="475.60" y="370.91" fill="#71717a" font-size="11.5">Copy-on-Write QueryScratchpad (0 shared-prefix mutation)</text>
+    <text x="38.80" y="391.42" fill="#4ade80" font-weight="600">[L3]</text>
+    <text x="78.74" y="391.42" fill="#ffffff" font-weight="600">Fork-on-Query CoW Scratchpad</text>
+    <text x="873.40" y="390.91" fill="#4ade80" font-size="11.5" text-anchor="end">Dynamic Raw Restore · 0 Weight Mutations</text>
+    <text x="54.40" y="431.08" fill="#a1a1aa" font-size="12.0" font-weight="600">1</text>
+    <text x="69.62" y="431.08" fill="#ffffff" font-size="12.0" font-weight="600">Byte-Engram 2-Hop</text>
+    <text x="54.40" y="450.91" fill="#d4d4d8" font-size="11.5">64-bit UTF-8 n-grams</text>
+    <text x="54.40" y="470.91" fill="#71717a" font-size="11.5">IDF + proximity boost</text>
+    <text x="265.00" y="431.08" fill="#a1a1aa" font-size="12.0" font-weight="600">2</text>
+    <text x="280.22" y="431.08" fill="#ffffff" font-size="12.0" font-weight="600">Boundary Guards</text>
+    <text x="265.00" y="450.91" fill="#d4d4d8" font-size="11.5">Block-0 sink pin</text>
+    <text x="265.00" y="470.91" fill="#71717a" font-size="11.5">+ right-neighbor guard</text>
+    <text x="475.60" y="431.08" fill="#a1a1aa" font-size="12.0" font-weight="600">3</text>
+    <text x="490.82" y="431.08" fill="#ffffff" font-size="12.0" font-weight="600">Inclusion-Exclusion</text>
+    <text x="475.60" y="450.91" fill="#d4d4d8" font-size="11.5">Exact mass subtraction</text>
+    <text x="475.60" y="470.91" fill="#71717a" font-size="11.5">async k8v4 raw restore</text>
+    <text x="694.00" y="431.08" fill="#4ade80" font-size="12.0" font-weight="600">4</text>
+    <text x="709.22" y="431.08" fill="#ffffff" font-size="12.0" font-weight="600">Joint SDPA</text>
+    <text x="694.00" y="450.91" fill="#d4d4d8" font-size="11.5">Restored + Semigroup KV</text>
+    <text x="694.00" y="470.91" fill="#4ade80" font-size="11.5">over frozen weights</text>
+    <text x="475.60" y="530.91" fill="#71717a" font-size="11.5">routing gate: turn delta Δ, fan-out graph &amp; privacy guard</text>
+    <text x="38.80" y="551.42" fill="#4ade80" font-weight="600">[L4]</text>
+    <text x="78.74" y="551.42" fill="#ffffff" font-weight="600">HybridPHOTONRouter &amp; Gateway</text>
+    <text x="873.40" y="550.91" fill="#71717a" font-size="11.5" text-anchor="end">Cost &amp; TPM Arbitrage · photon2 serve</text>
+    <text x="62.20" y="591.08" fill="#ffffff" font-size="12.0" font-weight="600">Local Deflection</text>
+    <text x="62.20" y="610.91" fill="#71717a" font-size="11.5">&lt; 2,050 tok snap-back · 0 TPM</text>
+    <text x="350.80" y="591.08" fill="#ffffff" font-size="12.0" font-weight="600">TPM-Free Parallel Fan-Out</text>
+    <text x="350.80" y="610.91" fill="#71717a" font-size="11.5">N local workers -&gt; ledger append</text>
+    <text x="639.40" y="591.08" fill="#ffffff" font-size="12.0" font-weight="600">Gemini 4 Cloud Escalation</text>
+    <text x="639.40" y="610.91" fill="#71717a" font-size="11.5">frontier synthesis @ </text>
+    <text x="786.04" y="610.91" fill="#4ade80" font-size="11.5">95% cached</text>
+  </g>
+</svg>

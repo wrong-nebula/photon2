@@ -34,6 +34,7 @@ import torch.nn.functional as F
 
 from photon2.prefix_compiler import CanonicalPrefixCompiler
 from photon2.torch_engine import (
+    _sync_device,
     compute_model_weight_fingerprint,
     load_hf_photon_engine,
 )
@@ -106,8 +107,10 @@ def _hf_full_kv_reference(
 ) -> tuple[torch.Tensor, tuple[int, ...], float]:
     """Run exact unmodified HuggingFace model prefill + greedy decode."""
     stop_set = set(stop_token_ids)
+    _sync_device(input_ids.device)
     t0 = time.perf_counter()
     out = model(input_ids=input_ids, use_cache=True)
+    _sync_device(input_ids.device)
     ttft_ms = (time.perf_counter() - t0) * 1000.0
     first_logits = out.logits[0, -1].float().detach().cpu()
 
@@ -132,6 +135,7 @@ def run_eval(
     *,
     device: str = "cpu",
     max_new_tokens: int = 32,
+    no_think: bool = False,
     out_path: str | None = None,
 ) -> dict[str, Any]:
     print(f"Loading pretrained HF model: {model_id} on device={device} ...")
@@ -168,6 +172,8 @@ def run_eval(
         cfg = ModelConfig(model=model_id, thinking_level="low")
         system = "You are a precise engineering log assistant. Reply directly with exact codes."
         doc, queries = _build_handbook_and_needles()
+        if no_think:
+            queries = [(f"{q_text} /no_think", code) for q_text, code in queries]
 
         compiled_queries = [
             compiler.compile(
@@ -253,6 +259,7 @@ def run_eval(
             ("compressed_only", 0),
             ("photon2_fork_on_query_k4", 4),
             ("photon2_fork_on_query_k8", 8),
+            ("all_k8v4_full_restore", 256),
         ):
             cache = ImplicitRadixCache(
                 n_kv_heads=n_layers * n_kv_heads,
@@ -410,12 +417,18 @@ def main() -> None:
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M-Instruct")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument(
+        "--no-think",
+        action="store_true",
+        help="Append '/no_think' to user queries (useful for Qwen3 thinking models).",
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     run_eval(
         args.model,
         device=args.device,
         max_new_tokens=args.max_new_tokens,
+        no_think=args.no_think,
         out_path=args.out,
     )
 

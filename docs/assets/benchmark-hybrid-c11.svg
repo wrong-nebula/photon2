@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920.0 434.0" width="920" height="434" role="img" aria-label="photon2 — Cloud Arbitrage &amp; Portable C11 Kernel Benchmarks">
+  <title>photon2 — Cloud Arbitrage &amp; Portable C11 Kernel Benchmarks</title>
+  <desc>Side-by-side TUI benchmark comparison: Cloud Caching &amp; TPM Arbitrage (photon2 eval + live Gemini/OpenRouter runs) and Portable C11 vs NumPy kernels.</desc>
+  <defs>
+    <pattern id="p-light-262626" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0.5" y="0.5" width="1.2" height="1.2" fill="#262626" opacity="0.90"/><rect x="2.5" y="2.5" width="1.2" height="1.2" fill="#262626" opacity="0.90"/></pattern>
+    <pattern id="p-med-4ade80" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="2" height="2" fill="#4ade80" opacity="0.72"/><rect x="2" y="2" width="2" height="2" fill="#4ade80" opacity="0.72"/><rect x="2" y="0" width="2" height="2" fill="#4ade80" opacity="0.20"/><rect x="0" y="2" width="2" height="2" fill="#4ade80" opacity="0.20"/></pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="919.0" height="433.0" rx="8" fill="#0a0a0a" stroke="#262626" stroke-width="1"/>
+  <rect x="27.10" y="27.00" width="421.20" height="380.00" fill="#0d0d0d"/>
+  <rect x="471.70" y="27.00" width="421.20" height="380.00" fill="#0d0d0d"/>
+  <path d="M471.70,227.00H892.90 M27.10,267.00H448.30 M27.10,257.00V277.00 M448.30,257.00V277.00 M471.70,217.00V237.00 M892.90,217.00V237.00" fill="none" stroke="#262626" stroke-width="1.15" stroke-linecap="square"/>
+  <path d="M27.10,27.00H34.90 M300.10,27.00H448.30 M471.70,27.00H479.50 M729.10,27.00H775.90 M885.10,27.00H892.90 M27.10,407.00H448.30 M471.70,407.00H892.90 M27.10,27.00V257.00 M27.10,277.00V407.00 M448.30,27.00V257.00 M448.30,277.00V407.00 M471.70,27.00V217.00 M471.70,237.00V407.00 M892.90,27.00V217.00 M892.90,237.00V407.00" fill="none" stroke="#3f3f46" stroke-width="1.15" stroke-linecap="square"/>
+  <circle cx="42.70" cy="67.00" r="2.8" fill="none" stroke="#71717a" stroke-width="1.35"/>
+  <rect x="140.20" y="81.70" width="156.00" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="140.20" y="101.70" width="156.00" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="140.20" y="121.70" width="156.00" height="10.60" fill="#52525b" opacity="0.94"/>
+  <circle cx="42.70" cy="167.00" r="3.1" fill="#4ade80"/>
+  <rect x="140.20" y="181.70" width="78.00" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="218.20" y="181.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="226.00" y="181.70" width="70.20" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="140.20" y="201.70" width="62.40" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="202.60" y="201.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="210.40" y="201.70" width="85.80" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="140.20" y="221.70" width="31.20" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="171.40" y="221.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="179.20" y="221.70" width="117.00" height="10.60" fill="url(#p-light-262626)"/>
+  <polygon points="40.40,303.50 45.90,307.00 40.40,310.50" fill="#4ade80"/>
+  <rect x="54.40" y="321.70" width="218.40" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="272.80" y="321.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="280.60" y="321.70" width="54.60" height="10.60" fill="url(#p-light-262626)"/>
+  <polygon points="40.40,363.50 45.90,367.00 40.40,370.50" fill="#4ade80"/>
+  <rect x="54.40" y="381.70" width="249.60" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="304.00" y="381.70" width="31.20" height="10.60" fill="url(#p-light-262626)"/>
+  <polygon points="485.00,63.50 490.50,67.00 485.00,70.50" fill="#4ade80"/>
+  <rect x="553.60" y="81.70" width="234.00" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="553.60" y="101.70" width="93.60" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="647.20" y="101.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="655.00" y="101.70" width="132.60" height="10.60" fill="url(#p-light-262626)"/>
+  <polygon points="485.00,143.50 490.50,147.00 485.00,150.50" fill="#4ade80"/>
+  <rect x="553.60" y="161.70" width="234.00" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="553.60" y="181.70" width="31.20" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="584.80" y="181.70" width="202.80" height="10.60" fill="url(#p-light-262626)"/>
+  <polyline points="484.10,287.20 486.50,289.80 490.90,284.00" fill="none" stroke="#4ade80" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="484.10,327.20 486.50,329.80 490.90,324.00" fill="none" stroke="#4ade80" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="484.10,367.20 486.50,369.80 490.90,364.00" fill="none" stroke="#4ade80" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="&#x27;OpenMono&#x27;, &#x27;Open Mono&#x27;, ui-monospace, &#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, Consolas, monospace" font-size="13.0">
+    <text x="38.80" y="31.42" fill="#4ade80" font-weight="600">[CLOUD]</text>
+    <text x="102.84" y="31.42" fill="#ffffff" font-weight="600">Caching &amp; TPM Arbitrage</text>
+    <text x="54.40" y="71.08" fill="#a1a1aa" font-size="12.0" font-weight="600">Naive RAG (cloud-only)</text>
+    <text x="436.60" y="70.91" fill="#71717a" font-size="11.5" text-anchor="end">8 cloud · 0 local</text>
+    <text x="54.40" y="90.91" fill="#71717a" font-size="11.5">Cache Hit</text>
+    <text x="436.60" y="90.91" fill="#71717a" font-size="11.5" text-anchor="end">0.0%</text>
+    <text x="54.40" y="110.91" fill="#71717a" font-size="11.5">TPM Bill</text>
+    <text x="436.60" y="110.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">52,475 tok</text>
+    <text x="54.40" y="130.91" fill="#71717a" font-size="11.5">Est Cost</text>
+    <text x="436.60" y="130.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">$0.1312</text>
+    <text x="54.40" y="171.08" fill="#ffffff" font-size="12.0" font-weight="600">PHOTON2 Hybrid Ledger</text>
+    <text x="436.60" y="170.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">3 cloud + 5 local</text>
+    <text x="54.40" y="190.91" fill="#71717a" font-size="11.5">Cache Hit</text>
+    <text x="436.60" y="190.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">52.1%</text>
+    <text x="54.40" y="210.91" fill="#71717a" font-size="11.5">TPM Bill</text>
+    <text x="374.20" y="210.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">22,487</text>
+    <text x="436.60" y="210.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">-57.2%</text>
+    <text x="54.40" y="230.91" fill="#71717a" font-size="11.5">Est Cost</text>
+    <text x="374.20" y="230.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">$0.0284</text>
+    <text x="436.60" y="230.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">-78.3%</text>
+    <text x="38.80" y="290.91" fill="#a1a1aa" font-size="11.5" font-weight="600">LIVE VERIFIED CLOUD CACHE RUNS</text>
+    <text x="54.40" y="310.91" fill="#ffffff" font-size="11.5">Gemini 3.5 Flash-Lite</text>
+    <text x="436.60" y="310.91" fill="#71717a" font-size="11.5" text-anchor="end">10,202 / 12,880 tok</text>
+    <text x="436.60" y="330.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">79.2% hit</text>
+    <text x="54.40" y="370.91" fill="#ffffff" font-size="11.5">OpenRouter Nemotron</text>
+    <text x="436.60" y="370.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">2.2x faster TTFT</text>
+    <text x="436.60" y="390.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">89.4% hit</text>
+    <text x="483.40" y="31.42" fill="#4ade80" font-weight="600">[C11]</text>
+    <text x="531.37" y="31.42" fill="#ffffff" font-weight="600">Portable Native Kernels</text>
+    <text x="873.40" y="30.91" fill="#71717a" font-size="11.5" text-anchor="end">8 x 256 x 128</text>
+    <text x="499.00" y="71.08" fill="#ffffff" font-size="12.0" font-weight="600">k8v4 + Pre-RoPE Codec</text>
+    <text x="881.20" y="71.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">2.36x faster</text>
+    <text x="499.00" y="90.91" fill="#71717a" font-size="11.5">NumPy</text>
+    <text x="881.20" y="90.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">2.96 ms</text>
+    <text x="499.00" y="110.91" fill="#ffffff" font-size="11.5" font-weight="600">C11</text>
+    <text x="881.20" y="110.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">1.26 ms</text>
+    <text x="499.00" y="151.08" fill="#ffffff" font-size="12.0" font-weight="600">Semigroup Compact</text>
+    <text x="881.20" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">7.38x faster</text>
+    <text x="499.00" y="170.91" fill="#71717a" font-size="11.5">NumPy</text>
+    <text x="881.20" y="170.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">1.64 ms</text>
+    <text x="499.00" y="190.91" fill="#ffffff" font-size="11.5" font-weight="600">C11</text>
+    <text x="881.20" y="190.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">0.22 ms</text>
+    <text x="483.40" y="250.91" fill="#a1a1aa" font-size="11.5" font-weight="600">FIDELITY, DENSITY &amp; RETRIEVAL (photon2 bench)</text>
+    <text x="499.00" y="290.91" fill="#ffffff" font-size="11.5" font-weight="600">k8v4 vs BF16</text>
+    <text x="639.40" y="290.91" fill="#4ade80" font-size="11.5" font-weight="600">2.462x</text>
+    <text x="881.20" y="290.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">K cos=0.99999</text>
+    <text x="881.20" y="310.91" fill="#71717a" font-size="11.5" text-anchor="end">V cos=0.99528</text>
+    <text x="499.00" y="330.91" fill="#ffffff" font-size="11.5" font-weight="600">Semigroup 512tok</text>
+    <text x="639.40" y="330.91" fill="#4ade80" font-size="11.5" font-weight="600">504.1x</text>
+    <text x="881.20" y="330.91" fill="#71717a" font-size="11.5" text-anchor="end">vs BF16 Full-KV</text>
+    <text x="881.20" y="350.91" fill="#4ade80" font-size="11.5" text-anchor="end">0 / 4,096 Zero-Brk</text>
+    <text x="499.00" y="370.91" fill="#ffffff" font-size="11.5" font-weight="600">Byte-Engram 128K</text>
+    <text x="639.40" y="370.91" fill="#4ade80" font-size="11.5" font-weight="600">0.16 ms</text>
+    <text x="881.20" y="370.91" fill="#71717a" font-size="11.5" text-anchor="end">query latency</text>
+    <text x="881.20" y="390.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">Top-1 needle hit</text>
+  </g>
+</svg>

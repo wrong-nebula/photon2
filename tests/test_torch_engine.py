@@ -323,3 +323,113 @@ def test_bfloat16_weight_fingerprint_and_attach_detach() -> None:
     assert handle.weight_fingerprint == fp_before
     detach_photon2(handle)
     assert compute_model_weight_fingerprint(model) == fp_before
+
+
+def test_qwen3_style_qk_norm_and_nonsquare_o_proj_parity(tmp_path: Path) -> None:
+    """Verify pre-RoPE QK-norm (`q_norm`/`k_norm`) and `n_heads*head_dim != hidden_size` parity."""
+    from photon2.torch_engine import _apply_hf_position_embeddings, compute_photon_sdpa
+
+    class _MockQwen3Attention(nn.Module):
+        _photon2_returns_tuple = True
+
+        def __init__(self, hidden_size: int = 32, n_heads: int = 4, n_kv_heads: int = 2, head_dim: int = 16) -> None:
+            super().__init__()
+            self.head_dim = head_dim
+            self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.q_proj = nn.Linear(hidden_size, n_heads * head_dim, bias=False)
+            self.k_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+            self.v_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+            self.o_proj = nn.Linear(n_heads * head_dim, hidden_size, bias=False)
+            self.q_norm = nn.RMSNorm(head_dim, eps=1e-6)
+            self.k_norm = nn.RMSNorm(head_dim, eps=1e-6)
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        ) -> tuple[torch.Tensor, None]:
+            bsz, seq_len, _ = hidden_states.shape
+            q = self.q_norm(self.q_proj(hidden_states).view(bsz, seq_len, self.n_heads, self.head_dim)).transpose(1, 2)
+            k = self.k_norm(self.k_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim)).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            q, k = _apply_hf_position_embeddings(q, k, position_embeddings)
+            out, _ = compute_photon_sdpa(q, k_active=k, v_active=v, n_kv_heads=self.n_kv_heads, causal_active=True)
+            merged = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_heads * self.head_dim)
+            return self.o_proj(merged), None
+
+    class _MockQwen3Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head_dim = 16
+            self.embed = nn.Embedding(256, 32)
+            self.attn = _MockQwen3Attention(hidden_size=32, n_heads=4, n_kv_heads=2, head_dim=16)
+            self.lm_head = nn.Linear(32, 256, bias=False)
+
+        def _rotary(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            inv_freq = 1.0 / (1000000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
+            freqs = torch.einsum("bt,d->btd", position_ids.float(), inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return torch.cos(emb), torch.sin(emb)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            position_ids: torch.Tensor | None = None,
+            use_cache: bool = False,
+        ) -> SimpleNamespace:
+            if position_ids is None:
+                position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+            pos_emb = self._rotary(position_ids)
+            x = self.embed(input_ids % 256)
+            attn_out, _ = self.attn(x, position_embeddings=pos_emb)
+            return SimpleNamespace(logits=self.lm_head(x + attn_out))
+
+    torch.manual_seed(77)
+    model = _MockQwen3Model()
+    # Non-unit RMSNorm weights ensure missing q_norm/k_norm would measurably diverge!
+    with torch.no_grad():
+        model.attn.q_norm.weight.copy_(torch.linspace(0.5, 2.5, 16))
+        model.attn.k_norm.weight.copy_(torch.linspace(2.0, 0.4, 16))
+
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=16)
+    doc = DocumentRef("q3_doc", " ".join(f"tok_{i}_{i % 9}" for i in range(120)))
+    compiled = compiler.compile(
+        config=ModelConfig(model="mock-qwen3"),
+        system_instruction="Be exact.",
+        user_query="Recall tok_5_5.",
+        documents=[doc],
+    )
+
+    full_ids = torch.tensor([list(compiled.all_tokens)], dtype=torch.long)
+    with torch.no_grad():
+        ref_logits = model(full_ids).logits[0, -1].float()
+
+    cache = ImplicitRadixCache(
+        n_kv_heads=2,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=16,
+        ssd_cache_dir=tmp_path / "qwen3_ssd",
+        encrypt_ssd=True,
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+    # Cold pass computes exact full sequence through proxy (must match unmodified model bit-closely)
+    cold = engine.forward_compiled(compiled, top_k_evidence=64)
+    cold_logits = cold.logits[0, -1].float()
+    cold_cos = float(F.cosine_similarity(ref_logits.unsqueeze(0), cold_logits.unsqueeze(0)).item())
+    cold_kl = float(F.kl_div(F.log_softmax(cold_logits, dim=-1), F.softmax(ref_logits, dim=-1), reduction="sum").item())
+    assert cold_cos >= 0.99999
+    assert cold_kl < 1e-5
+
+    # Warm pass restores all blocks from encrypted k8v4 SSD (must retain tight ExStrata parity)
+    warm = engine.forward_compiled(compiled, top_k_evidence=64)
+    warm_logits = warm.logits[0, -1].float()
+    warm_cos = float(F.cosine_similarity(ref_logits.unsqueeze(0), warm_logits.unsqueeze(0)).item())
+    warm_kl = float(F.kl_div(F.log_softmax(warm_logits, dim=-1), F.softmax(ref_logits, dim=-1), reduction="sum").item())
+    assert warm_cos >= 0.995
+    assert warm_kl < 0.02
+    assert int(torch.argmax(ref_logits)) == int(torch.argmax(warm_logits))
+    engine.detach()

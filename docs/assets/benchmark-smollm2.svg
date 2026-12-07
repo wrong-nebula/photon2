@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920.0 414.0" width="920" height="414" role="img" aria-label="photon2 — Real Pretrained HF Validation (SmolLM2-135M-Instruct)">
+  <title>photon2 — Real Pretrained HF Validation (SmolLM2-135M-Instruct)</title>
+  <desc>Measured validation on frozen SmolLM2-135M-Instruct (30L GQA, bfloat16, Apple M1 CPU): metrics table plus Warm TTFT and KL divergence ASCII bar charts.</desc>
+  <defs>
+    <pattern id="p-light-262626" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0.5" y="0.5" width="1.2" height="1.2" fill="#262626" opacity="0.90"/><rect x="2.5" y="2.5" width="1.2" height="1.2" fill="#262626" opacity="0.90"/></pattern>
+    <pattern id="p-med-4ade80" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="2" height="2" fill="#4ade80" opacity="0.72"/><rect x="2" y="2" width="2" height="2" fill="#4ade80" opacity="0.72"/><rect x="2" y="0" width="2" height="2" fill="#4ade80" opacity="0.20"/><rect x="0" y="2" width="2" height="2" fill="#4ade80" opacity="0.20"/></pattern>
+    <pattern id="p-med-a1a1aa" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="2" height="2" fill="#a1a1aa" opacity="0.72"/><rect x="2" y="2" width="2" height="2" fill="#a1a1aa" opacity="0.72"/><rect x="2" y="0" width="2" height="2" fill="#a1a1aa" opacity="0.20"/><rect x="0" y="2" width="2" height="2" fill="#a1a1aa" opacity="0.20"/></pattern>
+    <pattern id="p-med-d4d4d8" width="4" height="4" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="2" height="2" fill="#d4d4d8" opacity="0.72"/><rect x="2" y="2" width="2" height="2" fill="#d4d4d8" opacity="0.72"/><rect x="2" y="0" width="2" height="2" fill="#d4d4d8" opacity="0.20"/><rect x="0" y="2" width="2" height="2" fill="#d4d4d8" opacity="0.20"/></pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="919.0" height="413.0" rx="8" fill="#0a0a0a" stroke="#262626" stroke-width="1"/>
+  <rect x="27.10" y="27.00" width="865.80" height="140.00" fill="#0d0d0d"/>
+  <rect x="27.10" y="27.00" width="865.80" height="40.00" fill="#121212"/>
+  <rect x="27.10" y="137.00" width="865.80" height="30.00" fill="#0d1610" opacity="0.95"/>
+  <rect x="27.10" y="207.00" width="421.20" height="180.00" fill="#0d0d0d"/>
+  <rect x="471.70" y="207.00" width="421.20" height="180.00" fill="#0d0d0d"/>
+  <path d="M27.10,207.00H34.90 M237.70,207.00H315.70 M440.50,207.00H448.30 M471.70,207.00H479.50 M666.70,207.00H760.30 M885.10,207.00H892.90 M34.90,347.00H440.50 M479.50,347.00H885.10 M27.10,387.00H448.30 M471.70,387.00H892.90 M27.10,207.00V387.00 M448.30,207.00V387.00 M471.70,207.00V387.00 M892.90,207.00V387.00" fill="none" stroke="#262626" stroke-width="1.15" stroke-linecap="square"/>
+  <path d="M27.10,27.00H34.90 M393.70,27.00H627.70 M885.10,27.00H892.90 M27.10,67.00H892.90 M27.10,167.00H892.90 M27.10,27.00V167.00 M892.90,27.00V167.00" fill="none" stroke="#3f3f46" stroke-width="1.15" stroke-linecap="square"/>
+  <rect x="171.40" y="241.70" width="140.40" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="171.40" y="261.70" width="7.80" height="10.60" fill="#d4d4d8" opacity="0.94"/>
+  <rect x="179.20" y="261.70" width="7.80" height="10.60" fill="url(#p-med-d4d4d8)"/>
+  <rect x="187.00" y="261.70" width="124.80" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="171.40" y="281.70" width="7.80" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="179.20" y="281.70" width="132.60" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="171.40" y="301.70" width="7.80" height="10.60" fill="#4ade80" opacity="0.94"/>
+  <rect x="179.20" y="301.70" width="132.60" height="10.60" fill="url(#p-light-262626)"/>
+  <polygon points="40.40,363.50 45.90,367.00 40.40,370.50" fill="#4ade80"/>
+  <rect x="616.00" y="241.70" width="140.40" height="10.60" fill="#52525b" opacity="0.94"/>
+  <rect x="616.00" y="261.70" width="54.60" height="10.60" fill="#a1a1aa" opacity="0.94"/>
+  <rect x="670.60" y="261.70" width="7.80" height="10.60" fill="url(#p-med-a1a1aa)"/>
+  <rect x="678.40" y="261.70" width="78.00" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="616.00" y="281.70" width="7.80" height="10.60" fill="url(#p-med-4ade80)"/>
+  <rect x="623.80" y="281.70" width="132.60" height="10.60" fill="url(#p-light-262626)"/>
+  <rect x="616.00" y="301.70" width="140.40" height="10.60" fill="url(#p-light-262626)"/>
+  <polyline points="484.10,367.20 486.50,369.80 490.90,364.00" fill="none" stroke="#4ade80" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="&#x27;OpenMono&#x27;, &#x27;Open Mono&#x27;, ui-monospace, &#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, Consolas, monospace" font-size="13.0">
+    <text x="38.80" y="31.25" fill="#4ade80" font-size="12.5" font-weight="600">[SmolLM2-135M-Instruct]</text>
+    <text x="224.28" y="31.25" fill="#ffffff" font-size="12.5" font-weight="600">Frozen HF Validation</text>
+    <text x="873.40" y="30.91" fill="#71717a" font-size="11.5" text-anchor="end">30L GQA · bfloat16 · Apple M1 CPU</text>
+    <text x="38.80" y="51.08" fill="#71717a" font-size="12.0" font-weight="600">Arm</text>
+    <text x="280.60" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">BlkRec</text>
+    <text x="366.40" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Cos</text>
+    <text x="444.40" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">KL(nats)</text>
+    <text x="506.80" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Top-1</text>
+    <text x="577.00" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">GenAgr</text>
+    <text x="631.60" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Ans</text>
+    <text x="740.80" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Warm TTFT</text>
+    <text x="803.20" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Skip</text>
+    <text x="881.20" y="51.08" fill="#71717a" font-size="12.0" font-weight="600" text-anchor="end">Zero-Brk</text>
+    <text x="38.80" y="91.08" fill="#a1a1aa" font-size="12.0">full_kv_exact</text>
+    <text x="280.60" y="91.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">1.00</text>
+    <text x="366.40" y="91.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">1.00000</text>
+    <text x="444.40" y="91.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">0.0000</text>
+    <text x="506.80" y="91.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">1.00</text>
+    <text x="577.00" y="91.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">1.00</text>
+    <text x="631.60" y="91.08" fill="#d4d4d8" font-size="12.0" text-anchor="end">3/3</text>
+    <text x="740.80" y="91.08" fill="#71717a" font-size="12.0" text-anchor="end">14,315.5 ms</text>
+    <text x="803.20" y="91.08" fill="#52525b" font-size="12.0" text-anchor="end">0.0%</text>
+    <text x="881.20" y="91.08" fill="#52525b" font-size="12.0" text-anchor="end">—</text>
+    <text x="38.80" y="111.08" fill="#71717a" font-size="12.0">compressed_only (k=0)</text>
+    <text x="280.60" y="111.08" fill="#52525b" font-size="12.0" text-anchor="end">0.00</text>
+    <text x="366.40" y="111.08" fill="#71717a" font-size="12.0" text-anchor="end">0.99207</text>
+    <text x="444.40" y="111.08" fill="#71717a" font-size="12.0" text-anchor="end">1.2259</text>
+    <text x="506.80" y="111.08" fill="#52525b" font-size="12.0" text-anchor="end">0.00</text>
+    <text x="577.00" y="111.08" fill="#52525b" font-size="12.0" text-anchor="end">0.02</text>
+    <text x="631.60" y="111.08" fill="#52525b" font-size="12.0" text-anchor="end">0/3</text>
+    <text x="740.80" y="111.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">935.2 ms</text>
+    <text x="803.20" y="111.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">91.8%</text>
+    <text x="881.20" y="111.08" fill="#a1a1aa" font-size="12.0" text-anchor="end">0/23,040</text>
+    <text x="38.80" y="131.08" fill="#ffffff" font-size="12.0" font-weight="600">fork_on_query_k4</text>
+    <text x="280.60" y="131.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">1.00</text>
+    <text x="366.40" y="131.08" fill="#d4d4d8" font-size="12.0" text-anchor="end">0.99831</text>
+    <text x="444.40" y="131.08" fill="#d4d4d8" font-size="12.0" text-anchor="end">0.4943</text>
+    <text x="506.80" y="131.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">1.00</text>
+    <text x="577.00" y="131.08" fill="#d4d4d8" font-size="12.0" text-anchor="end">0.92</text>
+    <text x="631.60" y="131.08" fill="#d4d4d8" font-size="12.0" text-anchor="end">2/3</text>
+    <text x="740.80" y="131.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">892.2 ms</text>
+    <text x="803.20" y="131.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">91.8%</text>
+    <text x="881.20" y="131.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">0/23,040</text>
+    <text x="38.80" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600">fork_on_query_k8</text>
+    <text x="280.60" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">1.00</text>
+    <text x="366.40" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">0.99920</text>
+    <text x="444.40" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">0.0666</text>
+    <text x="506.80" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">1.00</text>
+    <text x="577.00" y="151.08" fill="#ffffff" font-size="12.0" font-weight="600" text-anchor="end">0.92</text>
+    <text x="631.60" y="151.08" fill="#ffffff" font-size="12.0" font-weight="600" text-anchor="end">2/3</text>
+    <text x="740.80" y="151.08" fill="#ffffff" font-size="12.0" font-weight="600" text-anchor="end">1,541.7 ms</text>
+    <text x="803.20" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">91.8%</text>
+    <text x="881.20" y="151.08" fill="#4ade80" font-size="12.0" font-weight="600" text-anchor="end">0/23,040</text>
+    <text x="38.80" y="211.25" fill="#4ade80" font-size="12.5" font-weight="600">[TTFT]</text>
+    <text x="92.95" y="211.25" fill="#ffffff" font-size="12.5" font-weight="600">Warm Latency (ms)</text>
+    <text x="428.80" y="210.91" fill="#71717a" font-size="11.5" text-anchor="end">lower is faster</text>
+    <text x="38.80" y="250.91" fill="#71717a" font-size="11.5">full_kv_exact</text>
+    <text x="382.00" y="250.91" fill="#71717a" font-size="11.5" text-anchor="end">14,315.5</text>
+    <text x="436.60" y="250.91" fill="#71717a" font-size="11.5" text-anchor="end"> 1.0x</text>
+    <text x="38.80" y="270.91" fill="#d4d4d8" font-size="11.5">fork_on_query_k8</text>
+    <text x="382.00" y="270.91" fill="#ffffff" font-size="11.5" text-anchor="end"> 1,541.7</text>
+    <text x="436.60" y="270.91" fill="#ffffff" font-size="11.5" font-weight="600" text-anchor="end"> 9.3x</text>
+    <text x="38.80" y="290.91" fill="#71717a" font-size="11.5">compressed_only</text>
+    <text x="382.00" y="290.91" fill="#71717a" font-size="11.5" text-anchor="end">   935.2</text>
+    <text x="436.60" y="290.91" fill="#71717a" font-size="11.5" text-anchor="end">15.3x</text>
+    <text x="38.80" y="310.91" fill="#ffffff" font-size="11.5" font-weight="600">fork_on_query_k4</text>
+    <text x="382.00" y="310.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">   892.2</text>
+    <text x="436.60" y="310.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">16.0x</text>
+    <text x="54.40" y="370.91" fill="#71717a" font-size="11.5">91.8% prefix skipped · 16.0x faster warm TTFT at k4</text>
+    <text x="483.40" y="211.25" fill="#4ade80" font-size="12.5" font-weight="600">[KL]</text>
+    <text x="522.10" y="211.25" fill="#ffffff" font-size="12.5" font-weight="600">Divergence (nats)</text>
+    <text x="873.40" y="210.91" fill="#71717a" font-size="11.5" text-anchor="end">lower is closer</text>
+    <text x="483.40" y="250.91" fill="#71717a" font-size="11.5">compressed_only</text>
+    <text x="818.80" y="250.91" fill="#71717a" font-size="11.5" text-anchor="end">1.2259</text>
+    <text x="881.20" y="250.91" fill="#71717a" font-size="11.5" text-anchor="end"> miss</text>
+    <text x="483.40" y="270.91" fill="#d4d4d8" font-size="11.5">fork_on_query_k4</text>
+    <text x="818.80" y="270.91" fill="#d4d4d8" font-size="11.5" text-anchor="end">0.4943</text>
+    <text x="881.20" y="270.91" fill="#d4d4d8" font-size="11.5" text-anchor="end"> 2.5x</text>
+    <text x="483.40" y="290.91" fill="#ffffff" font-size="11.5" font-weight="600">fork_on_query_k8</text>
+    <text x="818.80" y="290.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">0.0666</text>
+    <text x="881.20" y="290.91" fill="#4ade80" font-size="11.5" font-weight="600" text-anchor="end">18.4x</text>
+    <text x="483.40" y="310.91" fill="#71717a" font-size="11.5">full_kv_exact</text>
+    <text x="818.80" y="310.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">0.0000</text>
+    <text x="881.20" y="310.91" fill="#a1a1aa" font-size="11.5" text-anchor="end">exact</text>
+    <text x="499.00" y="370.91" fill="#71717a" font-size="11.5">18.4x lower KL at k8 · 0 / 23,040 Zero-Breaker checks</text>
+  </g>
+</svg>
