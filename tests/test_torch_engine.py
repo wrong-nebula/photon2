@@ -746,3 +746,88 @@ def test_transformers_gemma3_and_smollm3_real_module_parity(tmp_path: Path) -> N
     assert s_warm_cos >= 0.995
     assert int(torch.argmax(s_ref)) == int(torch.argmax(s_warm.logits[0, -1].float()))
     seng.detach()
+
+
+def test_layer_selective_retrieval_tiering_conserves_mass_and_reduces_kv_transfers(tmp_path: Path) -> None:
+    """Verify MSA2 App. F Layer-Selective Retrieval Tiering: profiling, exact inclusion-exclusion, and KV savings."""
+    torch.manual_seed(909)
+    model = MiniFrozenTransformer(
+        vocab_size=1024, d_model=64, n_layers=6, n_heads=4, n_kv_heads=2, rope_layout=RoPELayout.POST_ROPE
+    )
+    model.eval()
+    fp_before = compute_model_weight_fingerprint(model)
+
+    compiler = CanonicalPrefixCompiler(block_size=16, min_prefix_tokens=64, trailing_window=32)
+    doc = _make_manual_doc()
+    compiled = compiler.compile(
+        config=ModelConfig(model="mini-tiering-6l"),
+        system_instruction="Use only the ops manual.",
+        user_query="What cipher does Geneva treasury issue for vault override?",
+        documents=[doc],
+    )
+
+    cache = ImplicitRadixCache(
+        n_kv_heads=6 * 2,
+        head_dim=16,
+        min_prefix_tokens=64,
+        trailing_window=32,
+        ssd_cache_dir=tmp_path / "tier_ssd",
+        encrypt_ssd=True,
+        rope_layout=RoPELayout.POST_ROPE,
+        k8v4_group_size=16,
+    )
+    engine = Photon2TorchEngine(model, cache, device="cpu", rope_layout=RoPELayout.POST_ROPE)
+
+    # 1. Training-free single-pass sensitivity profile (top 1/3 -> 2 of 6 layers) + query probe
+    profile = engine.profile_retrieval_layers(
+        compiled,
+        top_fraction=0.33,
+        non_critical_top_k=0,
+        install=True,
+        also_calibrate_query_probe=True,
+    )
+    assert profile.n_layers == 6
+    assert len(profile.critical_layers) == 2
+    assert len(profile.sensitivity_by_layer) == 6
+    assert all(v >= 0.0 for v in profile.sensitivity_by_layer.values())
+    assert cache.query_probe is not None
+
+    # Cold commit
+    cold = engine.forward_compiled(compiled, top_k_evidence=6, audit_breakers=True)
+    assert cold.zero_breaker_violations == 0
+
+    # 2. Verify exact per-layer inclusion-exclusion partition (ZERO double-counting, ZERO missing blocks!)
+    match = cache.match_prefix(compiled)
+    assert match.node is not None
+    all_cached_blocks = set(range(match.matched_blocks))
+    sp = cache.fork_query(
+        match, compiled, top_k_evidence=6, build_non_critical_tier=True, non_critical_top_k=0
+    )
+    crit_bg_blocks = {b for s in sp.compressed_background for b in s.block_indices}
+    crit_prom_blocks = set(sp.promoted_block_indices)
+    assert crit_bg_blocks.isdisjoint(crit_prom_blocks)
+    assert (crit_bg_blocks | crit_prom_blocks) == all_cached_blocks
+
+    nc_bg_blocks = {b for s in sp.non_critical_background for b in s.block_indices}
+    nc_prom_blocks = set(sp.non_critical_block_indices)
+    assert nc_bg_blocks.isdisjoint(nc_prom_blocks)
+    assert (nc_bg_blocks | nc_prom_blocks) == all_cached_blocks
+    assert len(nc_prom_blocks) < len(crit_prom_blocks)
+    sp.release()
+
+    # 3. Warm forward & O(1) decode cut promoted KV transfers by >=40% across non-critical layers
+    warm_tiered = engine.forward_compiled(compiled, top_k_evidence=6, audit_breakers=False)
+    assert warm_tiered.telemetry.cache_tier == CacheTier.VRAM
+    assert warm_tiered.layer_tier_kv_reduction_pct >= 40.0
+
+    dec_tiered = engine.generate_tokens(compiled, max_new_tokens=4, temperature=0.0, top_k_evidence=6)
+    assert dec_tiered.decode_steps == 4
+    assert dec_tiered.layer_tier_kv_reduction_pct >= 40.0
+
+    # 4. Clearing layer tiering restores 0.0% reduction and frozen weights remain SHA-256 bit-identical
+    engine.set_layer_tiering(None)
+    warm_uniform = engine.forward_compiled(compiled, top_k_evidence=6, audit_breakers=False)
+    assert warm_uniform.layer_tier_kv_reduction_pct == 0.0
+
+    engine.detach()
+    assert compute_model_weight_fingerprint(model) == fp_before

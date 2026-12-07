@@ -32,6 +32,8 @@ from .semigroup import (
     DCSnapshot,
     SemigroupSummary,
     compact_leaf_block,
+    compact_leaf_block_fps,
+    merge_summaries_fps,
     semigroup_merge_many,
     subtract_leaf_inclusion_exclusion,
 )
@@ -73,14 +75,17 @@ class RadixPrefixNode:
     ram_raw_fallback: K8V4Block | None = None  # Used only when ZDR / no SSD
     created_at: float = field(default_factory=time.time)
     children: dict[str, RadixPrefixNode] = field(default_factory=dict)
+    leaf_centroids: tuple[SemigroupSummary, ...] = ()
 
     @property
     def vram_bytes(self) -> int:
+        if self.leaf_centroids:
+            return sum(c.nbytes for c in self.leaf_centroids)
         return self.compressed_leaf.nbytes
 
     @property
     def ram_bytes(self) -> int:
-        total = self.compressed_leaf.nbytes + self.dc_snapshot.nbytes
+        total = self.vram_bytes + self.dc_snapshot.nbytes
         if self.recurrent_milestone is not None:
             total += self.recurrent_milestone.nbytes
         if self.ram_raw_fallback is not None:
@@ -114,6 +119,8 @@ class QueryScratchpad:
     promoted_raw_kv: dict[int, tuple[np.ndarray, np.ndarray]]
     retrieval_hits: tuple[RetrievalHit, ...]
     released: bool = False
+    non_critical_background: tuple[SemigroupSummary, ...] = ()
+    non_critical_block_indices: tuple[int, ...] = ()
 
     @property
     def promoted_block_indices(self) -> tuple[int, ...]:
@@ -155,6 +162,9 @@ class ImplicitRadixCache:
         k8v4_group_size: int = 32,
         pin_sink_blocks: int = 1,
         expand_right_neighbor: bool = True,
+        leaf_centroids: int = 1,
+        superblock_centroids: int = 1,
+        query_probe: np.ndarray | None = None,
     ) -> None:
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
@@ -168,6 +178,16 @@ class ImplicitRadixCache:
         self.k8v4_group_size = int(k8v4_group_size)
         self.pin_sink_blocks = max(0, int(pin_sink_blocks))
         self.expand_right_neighbor = bool(expand_right_neighbor)
+        self.leaf_centroids = max(1, int(leaf_centroids))
+        self.superblock_centroids = max(1, int(superblock_centroids))
+        self.query_probe: np.ndarray | None = None
+        self._probe_version: int = 0
+        # Cached FPS-merged superblocks for unmodified superblock groups (O(1) warm fork_query)
+        self._fps_superblock_cache: OrderedDict[
+            tuple[tuple[str, ...], int, int], tuple[SemigroupSummary, ...]
+        ] = OrderedDict()
+        if query_probe is not None:
+            self.set_query_probe(query_probe)
         self.zdr = bool(zdr)
 
         self.ssd_store = NVMeK8V4Store(
@@ -202,6 +222,17 @@ class ImplicitRadixCache:
         self.ram_evictions: int = 0
         self.reloaded_nodes_count: int = 0
         self._load_manifest()
+
+    def set_query_probe(self, query_probe: np.ndarray) -> None:
+        """Install a `(n_kv_heads, head_dim)` calibration-mean query probe (MSA2 App. E)."""
+        arr = np.asarray(query_probe, dtype=np.float32)
+        if arr.shape != (self.n_kv_heads, self.head_dim):
+            raise ValueError(
+                f"query_probe shape {arr.shape} must match ({self.n_kv_heads}, {self.head_dim})"
+            )
+        self.query_probe = arr.copy()
+        self._probe_version += 1
+        self._fps_superblock_cache.clear()
 
     @property
     def vram_used_bytes(self) -> int:
@@ -611,12 +642,26 @@ class ImplicitRadixCache:
                 dc_snap = dc_tracker.snapshot()
 
                 # Zero-Breaker Semigroup compaction for Tier 0 VRAM
-                summary = compact_leaf_block(
-                    k_for_summary,
-                    v_raw,
-                    blk.block_index,
-                    dc_mean=dc_snap.mean,
-                )
+                # Supports MSA2 calibration-mean Softmax Pool + unbalanced FPS L2 K-means centroids.
+                if self.leaf_centroids > 1:
+                    leaf_slots = compact_leaf_block_fps(
+                        k_for_summary,
+                        v_raw,
+                        blk.block_index,
+                        n_centroids=self.leaf_centroids,
+                        query_probe=self.query_probe,
+                        dc_mean=dc_snap.mean,
+                    )
+                    summary = semigroup_merge_many(leaf_slots, query_probe=self.query_probe)
+                else:
+                    summary = compact_leaf_block(
+                        k_for_summary,
+                        v_raw,
+                        blk.block_index,
+                        query_probe=self.query_probe,
+                        dc_mean=dc_snap.mean,
+                    )
+                    leaf_slots = ()
 
                 # Asymmetric k8v4 quantization for Tier 2 NVMe SSD cold backing
                 k8v4_blk = quantize_k8v4(
@@ -670,6 +715,7 @@ class ImplicitRadixCache:
                     recurrent_milestone=milestone,
                     ram_raw_fallback=None if stored_on_ssd else k8v4_blk,
                     created_at=ts,
+                    leaf_centroids=leaf_slots,
                 )
                 table[blk.rolling_hash] = node
                 self._admit_vram(node)
@@ -696,6 +742,69 @@ class ImplicitRadixCache:
         offset = target_position_offset if target_position_offset is not None else node.start_token
         return dequantize_k8v4(qblk, target_position_offset=offset)
 
+    def _fold_background(
+        self,
+        chain: Sequence[RadixPrefixNode],
+        promoted_leaves: Mapping[int, SemigroupSummary],
+    ) -> tuple[SemigroupSummary, ...]:
+        """Fold all non-promoted prefix leaves into superblocks with exact inclusion-exclusion."""
+        background: list[SemigroupSummary] = []
+        fanout = self.superblock_fanout
+        use_fps_merge = (
+            self.superblock_centroids > 1
+            or self.leaf_centroids > 1
+            or self.query_probe is not None
+        )
+        for start in range(0, len(chain), fanout):
+            group = chain[start : start + fanout]
+            if not group:
+                continue
+            if use_fps_merge:
+                any_promoted = any(n.block_index in promoted_leaves for n in group)
+                if not any_promoted:
+                    cache_key = (
+                        tuple(n.rolling_hash for n in group),
+                        self.superblock_centroids,
+                        self._probe_version,
+                    )
+                    with self._lock:
+                        cached_sb = self._fps_superblock_cache.get(cache_key)
+                        if cached_sb is not None:
+                            self._fps_superblock_cache.move_to_end(cache_key)
+                    if cached_sb is not None:
+                        background.extend(cached_sb)
+                        continue
+                unpromoted_slots: list[SemigroupSummary] = []
+                for n in group:
+                    if n.block_index in promoted_leaves:
+                        continue
+                    if n.leaf_centroids:
+                        unpromoted_slots.extend(n.leaf_centroids)
+                    else:
+                        unpromoted_slots.append(n.compressed_leaf)
+                if unpromoted_slots:
+                    merged_sb = merge_summaries_fps(
+                        unpromoted_slots,
+                        n_centroids=self.superblock_centroids,
+                        query_probe=self.query_probe,
+                    )
+                    if not any_promoted:
+                        with self._lock:
+                            self._fps_superblock_cache[cache_key] = merged_sb
+                            while len(self._fps_superblock_cache) > 4096:
+                                self._fps_superblock_cache.popitem(last=False)
+                    background.extend(merged_sb)
+            else:
+                parent_summary = semigroup_merge_many([n.compressed_leaf for n in group])
+                residual: SemigroupSummary | None = parent_summary
+                for n in group:
+                    leaf = promoted_leaves.get(n.block_index)
+                    if leaf is not None and residual is not None:
+                        residual = subtract_leaf_inclusion_exclusion(residual, leaf)
+                if residual is not None:
+                    background.append(residual)
+        return tuple(background)
+
     def fork_query(
         self,
         match: RadixMatchResult,
@@ -703,6 +812,8 @@ class ImplicitRadixCache:
         *,
         top_k_evidence: int = 8,
         now: float | None = None,
+        build_non_critical_tier: bool = False,
+        non_critical_top_k: int = 0,
     ) -> QueryScratchpad:
         """Fork an isolated Copy-on-Write QueryScratchpad over a read-only cached prefix.
 
@@ -711,6 +822,9 @@ class ImplicitRadixCache:
         3. Streams & dequantizes ONLY the top-K raw evidence blocks from Tier 2 k8v4 store.
         4. Recomputes inclusion-exclusion residual compressed parent summaries so promoted
            raw blocks are never double-counted.
+        5. Optionally builds a lightweight `non_critical_background` tier (MSA2 App. F)
+           so non-retrieval layers promote only sink + `non_critical_top_k` blocks while
+           preserving exact per-layer mass conservation.
         """
         chain = self._node_chain(match.node)
         node_by_block = {n.block_index: n for n in chain}
@@ -762,25 +876,36 @@ class ImplicitRadixCache:
 
         # Pin initial attention-sink / control-plane prefix blocks whenever evidence promotion
         # is active (`top_k_evidence > 0`), preventing sink key distortion in real pretrained LLMs.
+        sink_indices: list[int] = []
         if top_k_evidence > 0 and self.pin_sink_blocks > 0:
             for sink_node in chain[: self.pin_sink_blocks]:
                 _promote_node(sink_node)
+                if sink_node.block_index in promoted_raw:
+                    sink_indices.append(sink_node.block_index)
 
-        # Fold remaining prefix blocks into superblocks with exact inclusion-exclusion
-        background: list[SemigroupSummary] = []
-        fanout = self.superblock_fanout
-        for start in range(0, len(chain), fanout):
-            group = chain[start : start + fanout]
-            if not group:
-                continue
-            parent_summary = semigroup_merge_many([n.compressed_leaf for n in group])
-            residual: SemigroupSummary | None = parent_summary
-            for n in group:
-                leaf = promoted_leaves.get(n.block_index)
-                if leaf is not None and residual is not None:
-                    residual = subtract_leaf_inclusion_exclusion(residual, leaf)
-            if residual is not None:
-                background.append(residual)
+        background = self._fold_background(chain, promoted_leaves)
+
+        non_crit_bg: tuple[SemigroupSummary, ...] = ()
+        non_crit_indices: tuple[int, ...] = ()
+        if build_non_critical_tier:
+            nc_ordered: list[int] = []
+            nc_leaves: dict[int, SemigroupSummary] = {}
+            nc_k = max(0, int(non_critical_top_k))
+            for hit in hits[:nc_k]:
+                if hit.block_index in promoted_leaves and hit.block_index not in nc_leaves:
+                    nc_ordered.append(hit.block_index)
+                    nc_leaves[hit.block_index] = promoted_leaves[hit.block_index]
+            if nc_k > 0 and self.expand_right_neighbor and hits:
+                nxt_idx = hits[0].block_index + 1
+                if nxt_idx in promoted_leaves and nxt_idx not in nc_leaves:
+                    nc_ordered.append(nxt_idx)
+                    nc_leaves[nxt_idx] = promoted_leaves[nxt_idx]
+            for s_idx in sink_indices:
+                if s_idx in promoted_leaves and s_idx not in nc_leaves:
+                    nc_ordered.append(s_idx)
+                    nc_leaves[s_idx] = promoted_leaves[s_idx]
+            non_crit_indices = tuple(nc_ordered)
+            non_crit_bg = self._fold_background(chain, nc_leaves)
 
         return QueryScratchpad(
             base_node=match.node,
@@ -788,7 +913,9 @@ class ImplicitRadixCache:
             recompute_tokens=match.recompute_tokens,
             tier=match.tier,
             milestone=match.milestone,
-            compressed_background=tuple(background),
+            compressed_background=background,
             promoted_raw_kv=promoted_raw,
             retrieval_hits=tuple(hits),
+            non_critical_background=non_crit_bg,
+            non_critical_block_indices=non_crit_indices,
         )

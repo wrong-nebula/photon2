@@ -118,14 +118,24 @@ def compute_photon_sdpa(
     # 1. Compressed Semigroup background slots with log-mass attention bias + bg_gate
     n_bg = len(bg_summaries)
     bg_log_m_1d: torch.Tensor | None = None
+    bg_log_m_per_head: torch.Tensor | None = None
     if n_bg > 0:
         k_bg_np = np.stack([s.k_summary[h_start:h_end] for s in bg_summaries], axis=1)  # (H_kv, S, D)
         v_bg_np = np.stack([s.v_summary[h_start:h_end] for s in bg_summaries], axis=1)
-        log_m_np = np.array([s.log_mass_bias + bg_gate for s in bg_summaries], dtype=np.float32)
+        has_per_head = any(s.head_masses is not None for s in bg_summaries)
 
         k_bg = torch.from_numpy(k_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
         v_bg = torch.from_numpy(v_bg_np).to(device=device, dtype=dtype).unsqueeze(0).expand(bsz, -1, -1, -1)
-        bg_log_m_1d = torch.from_numpy(log_m_np).to(device=device, dtype=torch.float32)
+        if has_per_head:
+            # Shape (H_kv, S) -> expand GQA -> (1, H_q, 1, S)
+            log_m_2d = np.stack(
+                [s.log_mass_bias_per_head[h_start:h_end] + bg_gate for s in bg_summaries], axis=1
+            ).astype(np.float32)
+            bg_log_m_kv = torch.from_numpy(log_m_2d).to(device=device, dtype=torch.float32).view(1, h_kv, 1, n_bg)
+            bg_log_m_per_head = _expand_kv(bg_log_m_kv)
+        else:
+            log_m_np = np.array([s.log_mass_bias + bg_gate for s in bg_summaries], dtype=np.float32)
+            bg_log_m_1d = torch.from_numpy(log_m_np).to(device=device, dtype=torch.float32)
 
         k_parts.append(_expand_kv(k_bg))
         v_parts.append(_expand_kv(v_bg))
@@ -163,8 +173,11 @@ def compute_photon_sdpa(
 
     def _build_tile_bias(q_start_rel: int, q_end_rel: int, *, out_dtype: torch.dtype) -> torch.Tensor:
         tile_q = q_end_rel - q_start_rel
-        bias = torch.zeros((1, 1, tile_q, total_k), device=device, dtype=out_dtype)
-        if bg_log_m_1d is not None:
+        bias_heads = h_q if bg_log_m_per_head is not None else 1
+        bias = torch.zeros((1, bias_heads, tile_q, total_k), device=device, dtype=out_dtype)
+        if bg_log_m_per_head is not None:
+            bias[..., :n_bg] = bg_log_m_per_head.to(dtype=out_dtype)
+        elif bg_log_m_1d is not None:
             bias[..., :n_bg] = bg_log_m_1d.to(dtype=out_dtype).view(1, 1, 1, n_bg)
         if (causal_active and t_q > 1) or (sw is not None and t_a > 0):
             q_pos = torch.arange(t_a - t_q + q_start_rel, t_a - t_q + q_end_rel, device=device)[:, None]
@@ -368,6 +381,9 @@ class _ActiveExecutionContext:
     use_swa_kv_cache: bool = False
     forward_calls: int = 0
     total_q_tokens_projected: int = 0
+    critical_layers: frozenset[int] | None = None
+    promoted_blocks_transferred: int = 0
+    promoted_blocks_possible: int = 0
 
 
 def _hf_rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -583,14 +599,33 @@ class Photon2AttentionProxy(nn.Module):
         else:
             k_active_full, v_active_full = k_rot, v
 
-        # Gather background summaries + promoted raw blocks (Fork-on-Query + optional KVA split prefill)
+        # Gather background summaries + promoted raw blocks (Fork-on-Query + optional KVA split prefill).
+        # Under Layer-Selective Retrieval Tiering (MSA2 App. F), non-critical layers use their own
+        # inclusion-exclusion `non_critical_background` and skip non-sink raw `k8v4` H2D transfers.
         bg_list: list[SemigroupSummary] = []
         promoted_tensors: list[tuple[torch.Tensor, torch.Tensor]] = []
         if ctx.scratchpad is not None:
-            bg_list.extend(ctx.scratchpad.compressed_background)
+            use_non_critical = (
+                ctx.critical_layers is not None
+                and self.layer_idx not in ctx.critical_layers
+                and bool(
+                    ctx.scratchpad.non_critical_background
+                    or ctx.scratchpad.non_critical_block_indices
+                )
+            )
+            if use_non_critical:
+                bg_list.extend(ctx.scratchpad.non_critical_background)
+                selected_blocks = ctx.scratchpad.non_critical_block_indices
+            else:
+                bg_list.extend(ctx.scratchpad.compressed_background)
+                selected_blocks = ctx.scratchpad.promoted_block_indices
+
+            ctx.promoted_blocks_possible += len(ctx.scratchpad.promoted_block_indices)
+            ctx.promoted_blocks_transferred += len(selected_blocks)
+
             h_start = self.layer_idx * self.n_kv_heads
             h_end = h_start + self.n_kv_heads
-            for blk_idx in ctx.scratchpad.promoted_block_indices:
+            for blk_idx in selected_blocks:
                 pair = ctx.scratchpad.promoted_raw_kv.get(blk_idx)
                 if pair is None:
                     continue
@@ -772,6 +807,17 @@ def detach_photon2(handle: Photon2AttachHandle) -> None:
 
 
 @dataclass(frozen=True)
+class LayerTierProfile:
+    """Training-free per-layer retrieval sensitivity profile (MSA2 App. F / Table 11)."""
+
+    n_layers: int
+    critical_layers: tuple[int, ...]
+    sensitivity_by_layer: dict[int, float]
+    archived_mass_by_layer: dict[int, float]
+    top_fraction: float
+
+
+@dataclass(frozen=True)
 class TorchForwardReport:
     """Detailed output & audit report from one real PyTorch PHOTON forward pass."""
 
@@ -785,6 +831,7 @@ class TorchForwardReport:
     zero_breaker_checks: int
     confidence_margin: float
     kva_compacted_tokens: int = 0
+    layer_tier_kv_reduction_pct: float = 0.0
 
 
 def _extract_logits(model_out: Any) -> torch.Tensor:
@@ -839,6 +886,7 @@ class TorchDecodeReport:
     zero_breaker_checks: int
     confidence_margin: float
     kva_compacted_tokens: int = 0
+    layer_tier_kv_reduction_pct: float = 0.0
 
 
 class HFTokenizerAdapter:
@@ -888,6 +936,9 @@ class Photon2TorchEngine:
             if getattr(parent, name_attr).is_sliding
         }
         self._swa_checkpoints: dict[tuple[str, str], dict[int, tuple[np.ndarray, np.ndarray]]] = {}
+        self.layer_tier_profile: LayerTierProfile | None = None
+        self._critical_layers: frozenset[int] | None = None
+        self._non_critical_top_k: int = 0
 
         expected_heads = self.handle.n_layers * self.handle.n_kv_heads
         if cache.n_kv_heads != expected_heads or cache.head_dim != self.handle.head_dim:
@@ -898,6 +949,283 @@ class Photon2TorchEngine:
 
     def detach(self) -> None:
         detach_photon2(self.handle)
+
+    @torch.no_grad()
+    def calibrate_query_probe(
+        self,
+        compiled: CompiledPrompt,
+        *,
+        max_tokens: int = 512,
+    ) -> np.ndarray:
+        """Compute training-free calibration-mean query probe `q_hat = E[q]` (MSA2 App. E).
+
+        Runs a single short frozen forward pass capturing post-RoPE queries per global layer,
+        averages over the GQA query group and sequence positions, and installs the resulting
+        `(L * H_kv, D)` probe on `self.cache` for Zero-Breaker Softmax Pool & FPS compaction.
+        """
+        toks = compiled.all_tokens[: max(1, int(max_tokens))]
+        input_ids = torch.tensor([list(toks)], dtype=torch.long, device=self.device)
+        ctx = _ActiveExecutionContext(
+            position_offset=0,
+            bg_gate=self.bg_gate,
+            rope_layout=self.rope_layout,
+            capture_kv=False,
+            capture_q=True,
+            use_active_kv_cache=False,
+        )
+        self.handle.set_context(ctx)
+        try:
+            self._call_model(input_ids, position_offset=0)
+        finally:
+            self.handle.set_context(None)
+
+        h_kv = self.handle.n_kv_heads
+        per_layer_means: list[np.ndarray] = []
+        for l in range(self.handle.n_layers):
+            q_l = ctx.capture_q_by_layer[l]  # (H_q, T, D)
+            # Group query heads by their shared KV head and average across (group, tokens)
+            q_grouped = q_l.reshape(h_kv, -1, q_l.shape[1], q_l.shape[2])
+            per_layer_means.append(q_grouped.mean(axis=(1, 2)).astype(np.float32))
+        probe = np.concatenate(per_layer_means, axis=0)
+        self.cache.set_query_probe(probe)
+        return probe
+
+    def set_layer_tiering(
+        self,
+        critical_layers: Sequence[int] | None,
+        *,
+        non_critical_top_k: int = 0,
+    ) -> None:
+        """Enable or disable Layer-Selective Retrieval Tiering (MSA2 App. F / Table 11).
+
+        When `critical_layers` is provided, only those global layers promote the full
+        `top_k_evidence` raw `k8v4` blocks; all remaining layers promote only pinned
+        sink blocks plus `non_critical_top_k` blocks and attend to their exact
+        inclusion-exclusion Tier 0 Semigroup background. Pass `None` to restore uniform tiering.
+        """
+        if critical_layers is None:
+            self._critical_layers = None
+            self._non_critical_top_k = 0
+            return
+        valid = frozenset(int(l) for l in critical_layers if 0 <= int(l) < self.handle.n_layers)
+        if not valid:
+            raise ValueError(
+                f"critical_layers must contain at least one valid global layer in [0, {self.handle.n_layers - 1}]"
+            )
+        self._critical_layers = valid
+        self._non_critical_top_k = max(0, int(non_critical_top_k))
+
+    @torch.no_grad()
+    def profile_retrieval_layers(
+        self,
+        compiled: CompiledPrompt,
+        *,
+        top_fraction: float = 0.25,
+        min_critical_layers: int = 1,
+        max_tokens: int = 1024,
+        non_critical_top_k: int = 1,
+        install: bool = True,
+        also_calibrate_query_probe: bool = False,
+    ) -> LayerTierProfile:
+        """Profile retrieval-critical global layers training-free in ONE frozen forward pass.
+
+        Inspired by MSA2 App. F / Table 11: measures each global layer's exact relative
+        attention output drift `Delta_l = ||Attn_exact - Attn_compressed||_F / ||Attn_exact||_F`
+        when archived non-sink blocks `[B .. split)` are compacted to Tier 0 Semigroup
+        summaries while keeping Block 0 sink and the active query tail exact. Layers with
+        largest `Delta_l` are true long-range retrieval/induction layers and keep full raw
+        `k8v4` promotion; low-sensitivity layers safely run on Tier 0 summaries + sink.
+        """
+        from .semigroup import (
+            compact_leaf_block,
+            compact_leaf_block_fps,
+            merge_summaries_fps,
+            semigroup_merge_many,
+        )
+
+        # Keep the active query tail intact when truncating very long calibration prompts
+        if len(compiled.all_tokens) > max(1, int(max_tokens)):
+            cap = int(max_tokens)
+            tail_keep = min(max(compiled.block_size * 2, 128), cap // 3)
+            head_keep = cap - tail_keep
+            toks = tuple(compiled.all_tokens[:head_keep]) + tuple(compiled.all_tokens[-tail_keep:])
+        else:
+            toks = tuple(compiled.all_tokens)
+
+        t_len = len(toks)
+        blk_sz = compiled.block_size
+        if t_len < blk_sz * 3:
+            raise ValueError(f"Calibration prompt needs at least {blk_sz * 3} tokens, got {t_len}")
+
+        input_ids = torch.tensor([list(toks)], dtype=torch.long, device=self.device)
+        ctx = _ActiveExecutionContext(
+            position_offset=0,
+            bg_gate=self.bg_gate,
+            rope_layout=self.rope_layout,
+            capture_kv=True,
+            capture_q=True,
+            use_active_kv_cache=False,
+        )
+        self.handle.set_context(ctx)
+        try:
+            self._call_model(input_ids, position_offset=0)
+        finally:
+            self.handle.set_context(None)
+
+        h_kv = self.handle.n_kv_heads
+        n_layers = self.handle.n_layers
+        if also_calibrate_query_probe:
+            per_layer_means = []
+            for l in range(n_layers):
+                q_l = ctx.capture_q_by_layer[l]
+                q_grouped = q_l.reshape(h_kv, -1, q_l.shape[1], q_l.shape[2])
+                per_layer_means.append(q_grouped.mean(axis=(1, 2)).astype(np.float32))
+            self.cache.set_query_probe(np.concatenate(per_layer_means, axis=0))
+
+        # Partition tokens into: [0..sink_end) pinned sink, [sink_end..arch_end) archived middle, [arch_end..t_len) tail
+        sink_end = min(max(1, self.cache.pin_sink_blocks) * blk_sz, blk_sz)
+        tail_len = min(max(blk_sz, min(128, t_len // 4)), t_len - sink_end - blk_sz)
+        arch_end = sink_end + ((t_len - sink_end - tail_len) // blk_sz) * blk_sz
+        if arch_end <= sink_end:
+            arch_end = sink_end + blk_sz
+
+        # Evaluate tail query tokens (up to last 64 queries for fast O(1) CPU sensitivity audit)
+        q_eval_count = min(64, t_len - arch_end)
+        q_eval_start = t_len - q_eval_count
+
+        # Recover per-layer scaling & RoPE flags from attached proxies
+        proxy_by_layer: dict[int, Photon2AttentionProxy] = {}
+        for parent, child_name, _ in self.handle.wrapped_paths:
+            proxy = getattr(parent, child_name)
+            if not proxy.is_sliding and proxy.layer_idx >= 0:
+                proxy_by_layer[proxy.layer_idx] = proxy
+
+        sensitivity: dict[int, float] = {}
+        archived_mass: dict[int, float] = {}
+        fanout = self.cache.superblock_fanout
+
+        for l in range(n_layers):
+            q_np = ctx.capture_q_by_layer[l]  # (H_q, T, D)
+            k_np, v_np = ctx.capture_kv_by_layer[l]  # (H_kv, T, D)
+            proxy = proxy_by_layer.get(l)
+            layer_scale = (
+                proxy.attn_scale
+                if (proxy is not None and proxy.attn_scale is not None)
+                else (1.0 / math.sqrt(float(self.handle.head_dim)))
+            )
+
+            # Apply RoPE if cache stored PRE_ROPE keys
+            if self.rope_layout == RoPELayout.PRE_ROPE and (proxy is None or proxy.use_rope):
+                k_eval_np = apply_rope(k_np, np.arange(t_len, dtype=np.float32))
+            else:
+                k_eval_np = k_np
+
+            q_probe_l: np.ndarray | None = None
+            if self.cache.query_probe is not None:
+                q_probe_l = self.cache.query_probe[l * h_kv : (l + 1) * h_kv]
+
+            # Compact archived middle blocks `[sink_end .. arch_end)` into Tier 0 superblocks
+            layer_leaves: list[SemigroupSummary] = []
+            blk_idx = 1
+            for s_pos in range(sink_end, arch_end, blk_sz):
+                kb = k_eval_np[:, s_pos : s_pos + blk_sz, :]
+                vb = v_np[:, s_pos : s_pos + blk_sz, :]
+                if self.cache.leaf_centroids > 1:
+                    layer_leaves.extend(
+                        compact_leaf_block_fps(
+                            kb,
+                            vb,
+                            blk_idx,
+                            n_centroids=self.cache.leaf_centroids,
+                            query_probe=q_probe_l,
+                        )
+                    )
+                else:
+                    layer_leaves.append(
+                        compact_leaf_block(
+                            kb,
+                            vb,
+                            blk_idx,
+                            query_probe=q_probe_l,
+                        )
+                    )
+                blk_idx += 1
+
+            bg_summaries: list[SemigroupSummary] = []
+            step_leaves = fanout * self.cache.leaf_centroids
+            use_fps_or_probe = (
+                self.cache.superblock_centroids > 1
+                or self.cache.leaf_centroids > 1
+                or q_probe_l is not None
+            )
+            for gs in range(0, len(layer_leaves), step_leaves):
+                grp = layer_leaves[gs : gs + step_leaves]
+                if not grp:
+                    continue
+                if use_fps_or_probe:
+                    bg_summaries.extend(
+                        merge_summaries_fps(
+                            grp,
+                            n_centroids=self.cache.superblock_centroids,
+                            query_probe=q_probe_l,
+                        )
+                    )
+                else:
+                    bg_summaries.append(semigroup_merge_many(grp))
+
+            # Exact attention vs compressed-middle attention on CPU float32 for the tail queries
+            q_t = torch.from_numpy(q_np[:, q_eval_start:, :]).unsqueeze(0).float()  # (1, H_q, Q, D)
+            k_full_t = torch.from_numpy(k_eval_np).unsqueeze(0).float()
+            v_full_t = torch.from_numpy(v_np).unsqueeze(0).float()
+            h_q = q_t.shape[1]
+            gqa_rep = h_q // h_kv
+            k_full_exp = k_full_t if gqa_rep == 1 else k_full_t.repeat_interleave(gqa_rep, dim=1)
+            v_full_exp = v_full_t if gqa_rep == 1 else v_full_t.repeat_interleave(gqa_rep, dim=1)
+
+            scores_exact = torch.matmul(q_t, k_full_exp.transpose(-2, -1)) * layer_scale
+            q_pos = torch.arange(q_eval_start, t_len)[:, None]
+            k_pos = torch.arange(t_len)[None, :]
+            scores_exact = scores_exact.masked_fill((k_pos > q_pos)[None, None, :, :], float("-inf"))
+            probs_exact = F.softmax(scores_exact, dim=-1)
+            out_exact = torch.matmul(probs_exact, v_full_exp)
+            archived_mass[l] = float(probs_exact[..., sink_end:arch_end].sum(dim=-1).mean().item())
+
+            k_sink_t = torch.from_numpy(k_eval_np[:, :sink_end, :]).unsqueeze(0).float()
+            v_sink_t = torch.from_numpy(v_np[:, :sink_end, :]).unsqueeze(0).float()
+            k_tail_t = torch.from_numpy(k_eval_np[:, arch_end:, :]).unsqueeze(0).float()
+            v_tail_t = torch.from_numpy(v_np[:, arch_end:, :]).unsqueeze(0).float()
+
+            out_comp, _ = compute_photon_sdpa(
+                q_t,
+                k_active=k_tail_t,
+                v_active=v_tail_t,
+                bg_summaries=bg_summaries,
+                promoted_raw_kv=[(k_sink_t, v_sink_t)],
+                layer_idx=0,  # bg_summaries here are already single-layer `(H_kv, D)`!
+                n_kv_heads=h_kv,
+                bg_gate=self.bg_gate,
+                causal_active=True,
+                attn_scale=layer_scale,
+            )
+
+            diff_norm = float(torch.linalg.vector_norm(out_exact - out_comp).item())
+            ref_norm = float(torch.linalg.vector_norm(out_exact).item())
+            sensitivity[l] = diff_norm / (ref_norm + 1e-8)
+
+        ranked = sorted(range(n_layers), key=lambda idx: (-sensitivity[idx], idx))
+        k_crit = max(int(min_critical_layers), min(n_layers, math.ceil(n_layers * float(top_fraction))))
+        crit_tuple = tuple(sorted(ranked[:k_crit]))
+        profile = LayerTierProfile(
+            n_layers=n_layers,
+            critical_layers=crit_tuple,
+            sensitivity_by_layer=sensitivity,
+            archived_mass_by_layer=archived_mass,
+            top_fraction=float(top_fraction),
+        )
+        self.layer_tier_profile = profile
+        if install:
+            self.set_layer_tiering(crit_tuple, non_critical_top_k=non_critical_top_k)
+        return profile
 
     def _call_model(self, input_ids: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
         """Invoke model cleanly with exact `position_ids` and `logits_to_keep=1` (saves 10GB+ lm_head VRAM at 32K+)."""
@@ -1110,6 +1438,7 @@ class Photon2TorchEngine:
                 capture_q=audit_breakers,
                 use_active_kv_cache=use_active_kv_cache,
                 use_swa_kv_cache=use_active_kv_cache,
+                critical_layers=self._critical_layers,
             )
             prior_swa = self._seed_swa_from_match(compiled, match, ctx)
             self.handle.set_context(ctx)
@@ -1125,7 +1454,12 @@ class Photon2TorchEngine:
         # Chunked KVA Split Prefill: stream first `split_rel` tokens in bounded chunks,
         # compacting completed non-sink blocks into Zero-Breaker Semigroup summaries on the fly
         # while retaining exact raw k8v4 blocks for full Radix Cache commit.
-        from .semigroup import compact_leaf_block, semigroup_merge_many
+        from .semigroup import (
+            compact_leaf_block,
+            compact_leaf_block_fps,
+            merge_summaries_fps,
+            semigroup_merge_many,
+        )
 
         chunk_step = max(
             compiled.block_size,
@@ -1140,6 +1474,7 @@ class Photon2TorchEngine:
             capture_q=False,
             use_active_kv_cache=False,
             use_swa_kv_cache=True,
+            critical_layers=self._critical_layers,
         )
         self.handle.set_context(ctx)
         prior_swa = self._seed_swa_from_match(compiled, match, ctx)
@@ -1199,10 +1534,38 @@ class Photon2TorchEngine:
                         )
                         ctx.kva_pinned_kv_by_layer.setdefault(l, []).append((k_pin, v_pin))
                 else:
-                    leaf = compact_leaf_block(kb_rot, vb, block_index=blk_idx)
-                    pending_leaves.append(leaf)
-                    if len(pending_leaves) >= fanout:
-                        ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
+                    if self.cache.leaf_centroids > 1:
+                        leaves = compact_leaf_block_fps(
+                            kb_rot,
+                            vb,
+                            block_index=blk_idx,
+                            n_centroids=self.cache.leaf_centroids,
+                            query_probe=self.cache.query_probe,
+                        )
+                        pending_leaves.extend(leaves)
+                    else:
+                        leaf = compact_leaf_block(
+                            kb_rot,
+                            vb,
+                            block_index=blk_idx,
+                            query_probe=self.cache.query_probe,
+                        )
+                        pending_leaves.append(leaf)
+                    if len(pending_leaves) >= fanout * self.cache.leaf_centroids:
+                        if (
+                            self.cache.superblock_centroids > 1
+                            or self.cache.leaf_centroids > 1
+                            or self.cache.query_probe is not None
+                        ):
+                            ctx.kva_bg_summaries.extend(
+                                merge_summaries_fps(
+                                    pending_leaves,
+                                    n_centroids=self.cache.superblock_centroids,
+                                    query_probe=self.cache.query_probe,
+                                )
+                            )
+                        else:
+                            ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
                         pending_leaves.clear()
 
             # Stream this chunk straight to Tier 2 k8v4 NVMe and drop host float32 buffers immediately
@@ -1212,7 +1575,20 @@ class Photon2TorchEngine:
             chunk_blocks.clear()
 
         if pending_leaves:
-            ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
+            if (
+                self.cache.superblock_centroids > 1
+                or self.cache.leaf_centroids > 1
+                or self.cache.query_probe is not None
+            ):
+                ctx.kva_bg_summaries.extend(
+                    merge_summaries_fps(
+                        pending_leaves,
+                        n_centroids=self.cache.superblock_centroids,
+                        query_probe=self.cache.query_probe,
+                    )
+                )
+            else:
+                ctx.kva_bg_summaries.append(semigroup_merge_many(pending_leaves))
             pending_leaves.clear()
 
         # Final exact tail (e.g. remaining 25% + active query) attends over compacted 75% + pinned sink
@@ -1284,7 +1660,13 @@ class Photon2TorchEngine:
 
         scratchpad: QueryScratchpad | None = None
         if match.node is not None:
-            scratchpad = self.cache.fork_query(match, compiled, top_k_evidence=top_k_evidence)
+            scratchpad = self.cache.fork_query(
+                match,
+                compiled,
+                top_k_evidence=top_k_evidence,
+                build_non_critical_tier=(self._critical_layers is not None),
+                non_critical_top_k=self._non_critical_top_k,
+            )
 
         try:
             logits, ctx, zb_violations, zb_checks, kva_compacted = self._run_prefill(
@@ -1325,6 +1707,11 @@ class Photon2TorchEngine:
             baseline_cost_usd=0.0,
             backend_name=self.name,
         )
+        kv_red_pct = (
+            100.0 * (1.0 - (ctx.promoted_blocks_transferred / float(ctx.promoted_blocks_possible)))
+            if ctx.promoted_blocks_possible > 0
+            else 0.0
+        )
         return TorchForwardReport(
             logits=logits,
             telemetry=telemetry,
@@ -1336,6 +1723,7 @@ class Photon2TorchEngine:
             zero_breaker_checks=zb_checks,
             confidence_margin=confidence,
             kva_compacted_tokens=kva_compacted,
+            layer_tier_kv_reduction_pct=kv_red_pct,
         )
 
     @torch.no_grad()
@@ -1376,7 +1764,13 @@ class Photon2TorchEngine:
 
         scratchpad: QueryScratchpad | None = None
         if match.node is not None:
-            scratchpad = self.cache.fork_query(match, compiled, top_k_evidence=top_k_evidence)
+            scratchpad = self.cache.fork_query(
+                match,
+                compiled,
+                top_k_evidence=top_k_evidence,
+                build_non_critical_tier=(self._critical_layers is not None),
+                non_critical_top_k=self._non_critical_top_k,
+            )
 
         generated: list[int] = []
         zb_violations = 0
@@ -1453,6 +1847,11 @@ class Photon2TorchEngine:
         )
         total_wrapped = max(1, self.handle.n_layers + self.handle.n_sliding_layers)
         q_per_layer = (ctx.total_q_tokens_projected if ctx is not None else 0) // total_wrapped
+        kv_red_pct = (
+            100.0 * (1.0 - (ctx.promoted_blocks_transferred / float(ctx.promoted_blocks_possible)))
+            if (ctx is not None and ctx.promoted_blocks_possible > 0)
+            else 0.0
+        )
         return TorchDecodeReport(
             generated_token_ids=tuple(generated),
             decoded_text=decoded_text,
@@ -1465,6 +1864,7 @@ class Photon2TorchEngine:
             zero_breaker_checks=zb_checks,
             confidence_margin=confidence,
             kva_compacted_tokens=kva_compacted,
+            layer_tier_kv_reduction_pct=kv_red_pct,
         )
 
     def generate(
