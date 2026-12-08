@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(photon2_ggml
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Zero-dependency C++17 llama.cpp / GGML ABI bridge for IPC-PHOTON v1"
     LANGUAGES C CXX
 )

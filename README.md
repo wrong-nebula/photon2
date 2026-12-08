@@ -19,7 +19,7 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 ### What ships today vs. roadmap
 
 - **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe backing (**`k8v4`**, default Signed-FWHT Lloyd-Max **`k8v4_fwht_v`**, and **`k4v4_kvlinc`** `3.7×` 4-bit K+V codecs), Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with **hybrid 64-bit Byte-Engram + in-flight Tier 0 `<q, k_summary>` semantic block routing**, **Exact Log-Sum-Exp Softmax Pool + unbalanced FPS L2 K-Means**, **training-free Layer-Selective Retrieval Tiering**, **KVA 75% Split Prefill** (`O(chunk_size)` streaming host RAM), frozen PyTorch/HuggingFace attention & recurrent hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE, and Qwen3.5 3:1 Gated DeltaNet** with seekable NVMe milestones on Apple MPS, CUDA, & CPU), portable C11 shared library (ABI v1.1 with native Signed-FWHT, 4-bit Lloyd-Max LUT, & per-channel 4-bit K kernels) + **C++17 `llama.cpp`/GGML hook, Zero-Python Byte-Engram scorer, and upstream patch** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
-- **Next up after `v0.1.0`:** Upstream `llama.cpp` PR review, 64K–128K A100/L4 multi-turn serving benchmarks, and fused CUDA/Metal SDPA kernels for Tier 0 log-mass bias.
+- **Next up after `v0.2.0`:** Upstream `llama.cpp` PR review, 64K–128K A100/L4 multi-turn serving benchmarks, and custom Triton/Metal fused kernels for Tier 0 log-mass bias + in-flight `k4v4_kvlinc` dequant.
 
 ## Who it's for
 
@@ -124,10 +124,10 @@ At **`32K`** on a free 15 GB Tesla T4, streaming KVA 75% commits all `32,453` to
   - **`Qwen/Qwen3-1.7B`** *(28L QK-Norm, `D=128`, post-`</think>` answer tokens, Layer-Tiered `fork_k8`)*:
     - **`k8v4_fwht_v`** (`66.28 MB` vs `68.25 MB` `k8v4`) cut `V_MSE` **14.5%** (`0.6894 → 0.5892`) and slashed Tiered `fork_k8` AnsKL **23.5%** (`0.00659 → 0.00504`, `3/3` needles, `1.00` Top-1).
     - **`k4v4_kvlinc`** (`45.28 MB`, **`-33.7%` SSD vs `k8v4`**, `3.71×` vs BF16) beat Hadamard-K `k4v4_fwht_lut` by **`10.8×` lower `K_MSE`** (`0.02284` vs `0.24750`), **`56.5×` lower `AllKL`** (`0.00034` vs `0.01922`, matching 8-bit `k8v4`'s `0.00024`), and **`2.8×` faster C11 decode** (`19.5 ms` vs `53.7 ms`), with `3/3` needles and `1.00` Top-1.
-  - **`Qwen/Qwen2.5-1.5B-Instruct` at `32K` (`32,453` tok, 5 needles, KVA 75% → Warm Tiered `fork_k8`):**
-    - `k8v4`: `363.32 MB` SSD, `13.98 MB` Tier 0 VRAM, `5/5` needles, `Top1=True`, `KL=0.731`.
-    - `k8v4_fwht_v`: `352.85 MB` SSD, `13.98 MB` Tier 0 VRAM, `5/5` needles, `Top1=True`, `Cos=0.8605`.
-    - **`k4v4_kvlinc`**: **`241.06 MB` SSD (`-33.7%` / `-122.3 MB` vs `k8v4`)**, `13.98 MB` Tier 0 VRAM (**`148×` smaller than Full-KV's `+2,070.5 MB`**), **`5/5` exact needles**, `0` `hit_max_tokens`, `Top1=True`, `KL=0.7993`, fastest cold (`25.5 s`, `+527.5 MB`) and warm (`1,935 ms`, `+47.8 MB`, `KV -52.5%`) passes of all 3 codecs.
+  - **`Qwen/Qwen2.5-1.5B-Instruct` at `32K` (`32,453` tok, 5 needles, KVA 75% → Warm Tiered `fork_k8`, Full-KV = `15,180.6 ms` / `+2,070.5 MB`):**
+    - `k8v4`: `363.32 MB` SSD, `13.98 MB` Tier 0 VRAM, **`251.5 ms` warm TTFT (`60.4×` faster than Full-KV, `+35.7 MB` = `58.0×` less VRAM)**, `5/5` needles, `Top1=True`, `KL=0.8069`.
+    - `k8v4_fwht_v` *(default)*: `352.85 MB` SSD, `13.98 MB` Tier 0 VRAM, **`298.6 ms` warm TTFT (`50.8×` faster, `+35.7 MB`)**, `5/5` needles, `Top1=True`, `Cos=0.8590`.
+    - **`k4v4_kvlinc`**: **`241.06 MB` SSD (`-33.7%` / `-122.3 MB` vs `k8v4`)**, `13.98 MB` Tier 0 VRAM (**`148×` smaller than Full-KV**), **`320.8 ms` warm TTFT (`47.3×` faster, `+35.7 MB`, `KV -52.5%`)**, **`5/5` exact needles**, `0` `hit_max_tokens`, `Top1=True`, `KL=0.9484`, fastest Cold KVA 75% (`20.1 s`, `+527.5 MB`).
 
 ### 3. Local Proxy Path (`mlx_lm.server` → `OpenAICompatLocalBackend`)
 

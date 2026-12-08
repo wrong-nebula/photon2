@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photon2"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clean-room Implicit PHOTON Cache Engine: 4-Zone Prefix Compiler, 3-Tier Radix Hierarchical KV Cache (VRAM/RAM/k8v4-NVMe), Fork-on-Query Exactness, and Gemini 4 Hybrid Router."
 readme = "README.md"
 license = "Apache-2.0"

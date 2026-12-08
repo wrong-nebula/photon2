@@ -2,6 +2,36 @@
 
 All notable changes to `photon2` (`IPC-PHOTON v1`) are documented in this file.
 
+## [0.2.0] - 2026-12-08
+
+Tier 2 KV Codec ABI v1.1 (Signed-FWHT Lloyd-Max `k8v4_fwht_v` & KVLinC `k4v4_kvlinc` in C11, Python, and C++17 `llama.cpp`), CUDA Tensor Core warm-path acceleration, and systems/precision hardening.
+
+### Highlights
+
+- **C11 ABI v1.1 Tier 2 KV Codecs ([`include/photon2_cache_abi.h`](include/photon2_cache_abi.h), [`csrc/photon2_core.c`](csrc/photon2_core.c), [`src/photon2/k8v4.py`](src/photon2/k8v4.py), [`src/photon2/native.py`](src/photon2/native.py)):**
+  - Added zero-dependency C11 + NumPy-parity kernels: `p2_fwht_signed_inplace` (deterministic SplitMix64 Rademacher signs + block-diagonal orthogonal Sylvester butterfly over $B = D \mathbin{\&} -D$), `p2_fwht_lut4_{quantize,dequantize}` (Signed-FWHT + exact 16-level $\mathcal{N}(0,1)$ Lloyd-Max 4-bit LUT, 1 FP16 RMS scale/vector), `p2_k4_per_channel_{quantize,dequantize}` (KVLinC-style per-channel asymmetric 4-bit Keys without Hadamard), and `p2_k8_{quantize,dequantize}`.
+  - Added backward-compatible v2 binary framing (`P2K8V4\x02\x00`) alongside legacy v1 (`P2K8V4\x01\x00`) with full Pre-RoPE rotation support after inverse FWHT/decode and AES-256-GCM encryption at rest.
+  - Defaulted `ImplicitRadixCache`, `load_hf_photon_engine`, and `LlamaHookConfig` to verified **`k8v4_fwht_v`** (`2.51×–2.54×` vs BF16, smaller and significantly lower KL than uniform `k8v4`); pass `kv_codec="k4v4_kvlinc"` for `3.66×–3.71×` compression (`-33.7%` SSD bytes).
+- **C++17 `llama.cpp` / GGML v2 Codec Integration ([`cpp/photon2_ggml_adapter.hpp`](cpp/photon2_ggml_adapter.hpp), [`cpp/photon2_ggml_adapter.cpp`](cpp/photon2_ggml_adapter.cpp), [`cpp/llama_photon2_hook.hpp`](cpp/llama_photon2_hook.hpp)):**
+  - Added `photon2::KvCodec::{K8V4, K8V4_FWHT_V, K4V4_FWHT_LUT, K4V4_KVLINC}`, `quantize_layer_block()`, `dequantize_layer_block()`, and `GgmlKvBridge::set_kv_codec()` with backward-compatible `.pk8v4` `flags` encoding (bits `8..15`), ChaCha20/keyed-MAC tamper checking, and Pre-RoPE order-independent reuse (`-33.6%` SSD with `K_cos = 0.99812`, `V_cos = 0.99540`, `11/11` suites ASan/UBSan + TSan clean).
+- **CUDA Tensor Core Warm Path & Manifest/Index I/O Speedups ([`src/photon2/torch_engine.py`](src/photon2/torch_engine.py), [`src/photon2/radix_cache.py`](src/photon2/radix_cache.py), [`src/photon2/k8v4.py`](src/photon2/k8v4.py)):**
+  - Restored native CUDA `F.scaled_dot_product_attention` Tensor Core execution on warm Fork-on-Query (`t_q >= 8`, FP16/BF16 with internal FP32 softmax accumulation) while retaining exact FP32 decode (`t_q < 8`) and CPU paths.
+  - Batched per-layer promoted-block H2D transfers (`10×` fewer PCIe launches), cached unmodified superblocks in `_fold_background` even when `query_probe is None`, switched `save_manifest()` from zlib `np.savez_compressed` to uncompressed `np.savez`, and batched `NVMeK8V4Store.flush_index()` once per `commit_prefix()` (`O(N^2) → O(N)`).
+- **Systems Hardening & Zone 1 Runtime Isolation:**
+  - Cold-write OS page-cache eviction (`POSIX_FADV_DONTNEED` on Linux / `F_NOCACHE` on macOS) in `NVMeK8V4Store.put()` and `save_pk8v4_file()` while keeping hot promoted reads warm in page cache.
+  - Added `cap_omp_threads_to_cgroup()` for Linux cgroup v2 containers, float32 SWA boundary checkpoints (preventing BF16 >65504 overflow), `finish_reason` / `hit_max_tokens` telemetry on `TorchDecodeReport`, and optional Zone 1 `runtime_profile_id` isolation salt in `ModelConfig` and `LlamaHookConfig` for external runtime hooks (LoRA / steering vectors).
+
+### Verified Headline Benchmarks (`v0.2.0`)
+
+- **32K CUDA Scaling & Codec A/B (Google Colab Tesla T4, `Qwen2.5-1.5B-Instruct`, `32,453` tok, `block_size=64`, `5/5` exact needles, `Top1=True`, `0` Zero-Breaker violations, Full-KV = `15,180.6 ms` / `+2,070.5 MB`):**
+  - `k8v4`: **`251.5 ms` (`60.4×` faster than Full-KV)**, `+35.7 MB` warm VRAM (`58.0×` less), `13.98 MB` Tier 0 VRAM (`148×` less), `363.32 MB` SSD.
+  - `k8v4_fwht_v` *(default)*: **`298.6 ms` (`50.8×` faster)**, `+35.7 MB` warm VRAM, `352.85 MB` SSD.
+  - `k4v4_kvlinc`: **`320.8 ms` (`47.3×` faster)**, `+35.7 MB` warm VRAM, **`241.06 MB` SSD (`-33.7%` / `-122.3 MB` vs `k8v4`)**, fastest Cold KVA 75% (`20.1 s`, `+527.5 MB`).
+- **4-Way Tier 2 Codec A/B (`Qwen3-1.7B` CUDA T4, `Qwen2.5-0.5B` M1 MPS, `Qwen3-0.6B` & `SmolLM2-135M` CPU):**
+  - `k8v4_fwht_v` cuts `V_MSE` **`14.4%–33.7%`** across all models, cuts isolated `AllKL` **`52.2%`** (`Qwen2.5-0.5B`) & **`60.4%`** (`Qwen3-0.6B`), and cuts `Qwen3-1.7B` Tiered `k8` AnsKL **`23.5%`** (`0.00659 → 0.00504`, `3/3` needles, `1.00` Top-1) using fewer bytes than `k8v4`.
+  - `k4v4_kvlinc` beats naive Hadamard-on-Keys (`k4v4_fwht_lut`) by **`56.5×–198×` lower `AllKL`** (`0.00034` vs `0.01922` on `Qwen3-1.7B`; `0.0390` vs `7.7383` on `Qwen2.5-0.5B`; `0.1668` vs `17.1890` on `Qwen3-0.6B`) while cutting SSD bytes **`33.7%`**.
+- **Verification:** `60/60` Python/PyTorch/HF/C11 tests (`40 passed, 4 skipped` pure-NumPy wheel check) + `11/11` C++17 `llama.cpp`/GGML suites (0 warnings under `-Werror`, ASan/UBSan & TSan clean).
+
 ## [0.1.0] - 2026-12-08
 
 First public release of **`photon2`** — a clean-room Apache-2.0 reference implementation of **IPC-PHOTON v1** (Implicit Prefix Caching + Hierarchical Tiered KV Compression + Copy-on-Write Fork-on-Query Exactness).

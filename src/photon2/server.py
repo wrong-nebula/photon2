@@ -384,7 +384,7 @@ class Photon2GatewayApp:
                 return _json_response(
                     {
                         "status": "ok",
-                        "version": "0.1.0",
+                        "version": "0.2.0",
                         "spec": "IPC-PHOTON v1",
                         "backend": self.state.backend_label,
                     }
@@ -691,7 +691,7 @@ class Photon2GatewayApp:
 
 def _build_handler(app: Photon2GatewayApp) -> type[BaseHTTPRequestHandler]:
     class Photon2RequestHandler(BaseHTTPRequestHandler):
-        server_version = "photon2/0.1.0"
+        server_version = "photon2/0.2.0"
 
         def log_message(self, format: str, *args: Any) -> None:
             return
