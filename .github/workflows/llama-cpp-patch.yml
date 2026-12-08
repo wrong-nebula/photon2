@@ -1,9 +1,12 @@
 name: llama.cpp patch check
 
-# Verifies that cpp/patches/llama_cpp_photon2.patch still applies to upstream
-# ggml-org/llama.cpp and that the patched `llama` target compiles with
-# -DLLAMA_PHOTON2=ON. Kept out of ci.yml so upstream drift shows up here
-# instead of failing unrelated pushes.
+# Verifies that cpp/patches/llama_cpp_photon2.patch applies to ggml-org/llama.cpp
+# and that the patched `llama` target compiles with -DLLAMA_PHOTON2=ON.
+#
+# Pushes and pull requests check the commit pinned in
+# cpp/patches/LLAMA_CPP_COMMIT, which is the commit the patch was generated
+# against. The weekly run checks upstream master instead: when it fails, the
+# patch needs a rebase and the pin a bump.
 
 on:
   push:
@@ -24,9 +27,9 @@ on:
   workflow_dispatch:
     inputs:
       llama_ref:
-        description: "ggml-org/llama.cpp branch, tag or commit to check against"
+        description: "ggml-org/llama.cpp branch, tag or commit to check against. Empty = the pinned commit."
         required: false
-        default: master
+        default: ""
 
 permissions:
   contents: read
@@ -37,11 +40,26 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check out upstream ggml-org/llama.cpp
+      - name: Pick the llama.cpp ref
+        id: llama
+        env:
+          INPUT_REF: ${{ inputs.llama_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            ref="$INPUT_REF"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            ref=master
+          else
+            ref="$(tr -d '[:space:]' < cpp/patches/LLAMA_CPP_COMMIT)"
+          fi
+          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check out ggml-org/llama.cpp
         uses: actions/checkout@v5
         with:
           repository: ggml-org/llama.cpp
-          ref: ${{ inputs.llama_ref || 'master' }}
+          ref: ${{ steps.llama.outputs.ref }}
           path: llama.cpp
 
       - name: Record upstream commit
@@ -49,7 +67,7 @@ jobs:
           git -C llama.cpp log -1 --format='Checked against ggml-org/llama.cpp %H (%cs)' \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Dry-run patch against upstream
+      - name: Dry-run patch
         run: bash cpp/scripts/apply_to_llama_cpp.sh --check llama.cpp
 
       # --copy, not the default symlink: the llama.cpp checkout lives inside
@@ -63,4 +81,7 @@ jobs:
             -DLLAMA_PHOTON2=ON \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF
-          cmake --build "$RUNNER_TEMP/llama-build" --target llama --parallel
+          cmake --build "$RUNNER_TEMP/llama-build" --target llama --parallel "$(nproc)"
+          # an unpatched tree also builds with the option set, so check the hook is really in
+          nm -DC "$RUNNER_TEMP/llama-build/bin/libllama.so" > "$RUNNER_TEMP/libllama.syms"
+          grep -q 'llama_context::init_photon2_cache' "$RUNNER_TEMP/libllama.syms"

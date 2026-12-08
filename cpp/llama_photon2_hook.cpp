@@ -991,7 +991,7 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
         slot_bias.bias_per_layer[l] = layer_kv.attn_log_mass_bias;
     }
 
-    /* 6. Register per-slot `log(m)` bias table for `llama_kv_cache::set_input_kq_mask` */
+    /* 6. Register per-slot `log(m)` bias table for `llama_kv_cache::set_input_attn_mask` */
     {
         std::lock_guard<std::mutex> lock(slot_mu_);
         active_slot_biases_[seq_id] = std::move(slot_bias);

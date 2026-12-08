@@ -6,7 +6,7 @@
  *   - Stride-aware (`nb[0..3]`) GGML F16/F32 KV tensor capture & write-back
  *     matching `llama_kv_cache`'s `k` / `v` (`k_stream` / `v_stream`) buffers.
  *   - `kq_mask` additive `log(m)` mass-bias injection for Tier 0 Semigroup slots
- *     (compatible with `llama_kv_cache::set_input_kq_mask` and `ggml_flash_attn_ext`).
+ *     (compatible with `llama_kv_cache::set_input_attn_mask` and `ggml_flash_attn_ext`).
  *   - Zero-Python C++17 64-bit Byte-Engram 4-stage block scorer built directly on
  *     `p2_hash_bytes_64` (IDF + 2-hop bridge + proximity synergy + uncovered rescue)
  *     with Block 0 sink pinning and right-neighbor continuation guard.
@@ -283,7 +283,7 @@ struct SlotRestoreResult {
  *   - `photon2::GgmlKvBridge` (3-tier radix cache + NVMe `.pk8v4` + Semigroup summaries)
  *   - Zero-Python C++17 `ByteEngramScorer`
  *   - Layer-Selective Retrieval Tiering (`critical_layers`)
- *   - Per-`seq_id` `kq_mask` `log(m)` bias table for `llama_kv_cache::set_input_kq_mask`
+ *   - Per-`seq_id` `kq_mask` `log(m)` bias table for `llama_kv_cache::set_input_attn_mask`
  */
 class LlamaPhoton2Hook {
 public:

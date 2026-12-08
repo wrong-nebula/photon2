@@ -27,11 +27,23 @@ photon2::LlamaPhoton2Hook::restore_prefix_for_slot()
         │       └─ Layer-Selective Retrieval Tiering (`critical_layers` vs sink+top-1 light tier)
         ├─ 3. GgmlKvBridge::fork_and_restore_tiered() [single-pass NVMe .pk8v4 load + exact inclusion-exclusion]
         ├─ 4. ggml_write_kv_slots() [nb[0..3] strided F16/F32 write into llama_kv_cache k/v]
-        └─ 5. Register per-seq_id `attn_log_mass_bias` -> llama_kv_cache::set_input_kq_mask()
+        └─ 5. Register per-seq_id `attn_log_mass_bias` -> llama_kv_cache::set_input_attn_mask()
                 └─ apply_kq_mask_log_mass_bias() adds log(m) to Semigroup cells, preserves -INF
 ```
 
+## Status
+
+The patch is a real `git diff` against the upstream commit recorded in [`patches/LLAMA_CPP_COMMIT`](patches/LLAMA_CPP_COMMIT). At that commit it applies and reverses cleanly, and the `llama` target compiles with `-DLLAMA_PHOTON2=ON` (GCC 11, Linux aarch64, CPU backend) with no warnings in the touched files. Without the option the build is unchanged: every change is behind `LLAMA_USE_PHOTON2`.
+
+Not done yet:
+
+- **Nothing in `llama.cpp` calls the hook.** There is no CLI or server flag and no public C API; a frontend has to call `llama_context::init_photon2_cache()` and `photon2_restore_prefix()` itself.
+- **Restored cells are not registered.** `photon2_restore_prefix()` writes K/V into the cache tensors but does not mark the cells as used in `llama_kv_cells`, so the attention mask still hides them. A restored prefix therefore has no effect on decoding until that is added.
+- **No GGUF model has been run through it.** There are no end-to-end TTFT, RAM or SSD numbers for `llama.cpp`.
+
 ## 1. Applying to Upstream `llama.cpp`
+
+Check out the commit in `patches/LLAMA_CPP_COMMIT` first. Upstream changes these files often, so a newer checkout may need the patch rebased; `.github/workflows/llama-cpp-patch.yml` checks the pinned commit on every change and upstream `master` weekly.
 
 ### Automated Apply Script
 
@@ -83,15 +95,24 @@ hcfg.kv_codec                     = photon2::KvCodec::K8V4_FWHT_V; // Or KvCodec
 hcfg.retrieval.top_k              = 4;
 hcfg.retrieval.pin_sink_block     = true;
 hcfg.retrieval.expand_right_neighbor = true;
-// Optional Layer-Selective Retrieval Tiering (e.g. Qwen3-4B critical retrieval layers):
-// hcfg.critical_layers = {14, 15, 16, 17, 18, 19, 20, 21};
+// Leave hcfg.critical_layers empty here (see below).
 
-ctx->init_photon2_cache(hcfg); // Reads hparams + attaches hook to llama_kv_cache
+if (!ctx->init_photon2_cache(hcfg)) {
+    // this context cannot use photon2, see the conditions below
+}
 ```
+
+`init_photon2_cache()` fills in the K/V shape, dtype and layout from the model and the KV cache, and returns `false` unless all of these hold:
+
+- the context memory is a single `llama_kv_cache` (not a hybrid, recurrent or iSWA memory);
+- every layer has K and V storage with the same `n_head_kv` and head dimension;
+- K and V are both `GGML_TYPE_F16` or both `GGML_TYPE_F32` (no quantized KV cache);
+- the cache stores no Hadamard-rotated K or V (`k_rot` / `v_rot` are unset);
+- `critical_layers` is empty. `llama.cpp` builds one attention mask per graph and shares it across layers, so per-layer slot counts cannot be expressed.
 
 ### Hook B: Strided GGML KV Capture & Commit (`src/llama-kv-cache.cpp` / `src/llama-context.cpp`)
 
-`ggml_tensor_to_view(const ggml_tensor * t, GgmlTensorView * out, void * host_buf)` preserves GGML's exact `type`, `ne[0..3]`, and byte strides `nb[0..3]`, handling both standard row-major `[n_embd_k_gqa, kv_size, n_stream]` and transposed V `[kv_size, n_embd_v_gqa, n_stream]` layouts in `GGML_TYPE_F16` or `GGML_TYPE_F32`:
+`ggml_tensor_to_view(const ggml_tensor * t, GgmlTensorView * out, void * host_buf)` copies GGML's `type`, `ne[0..3]`, and byte strides `nb[0..3]` for `GGML_TYPE_F16` or `GGML_TYPE_F32` tensors. That is the right view for the row-major `[n_embd_k_gqa, kv_size, n_stream]` layout. The transposed V cache (`v_trans == true`, flash attention off) is allocated with the same `ne` but addressed as `[kv_size, n_embd_v_gqa, n_stream]`, so its view needs `ne[0]` and `ne[1]` swapped and `nb[1] = nb[0] * ne[0]`; `photon2_kv_view()` in the patch does this. Capture is not wired into the patch yet:
 
 ```cpp
 for (uint32_t il = 0; il < n_layers; ++il) {
@@ -107,37 +128,44 @@ hook->commit_evaluated_prefix(ns_hash, prompt_tokens, n_prompt_tokens, &optional
 
 ### Hook C: Zero-Python Fork-on-Query Restore & Layer-Selective Tiering
 
+The patch adds `llama_context::photon2_restore_prefix()`, which builds the K/V views, calls `restore_prefix_for_slot()` and uploads the result. Tensors in host buffers are written in place; others go through one `ggml_backend_tensor_get` / `ggml_backend_tensor_set` round trip per tensor.
+
 ```cpp
 photon2::SlotRestoreResult res{};
-hook->restore_prefix_for_slot(
+const int32_t st = ctx->photon2_restore_prefix(
     seq_id, ns_hash, prompt_tokens, n_prompt_tokens,
     active_query_text, active_query_tokens, n_query_tokens,
-    k_views, v_views, /*dst_cell_offset=*/0, stream_idx, &res);
+    /*dst_cell_offset=*/0, &res);
 
-if (res.hit) {
-    // 1. Upload modified host_k[il]/host_v[il] back to device via ggml_backend_tensor_set
-    // 2. Evaluate ONLY the trailing `res.match.recompute_tokens` tokens!
+if (st == P2_OK && res.hit) {
+    // Intended next step: evaluate only the trailing `res.match.recompute_tokens` tokens.
+    // Not possible yet: the restored cells are not registered in llama_kv_cells (see Status).
 }
 ```
 
-When `critical_layers` is populated:
+In the standalone hook (not through the `llama.cpp` patch, see Hook A), when `critical_layers` is populated:
 - Critical retrieval layers restore `sink + top-K + right-neighbor` raw tokens + exact inclusion-exclusion residual Semigroup background.
 - Non-critical layers restore ONLY `sink + top-1` raw tokens + matched exact inclusion-exclusion residual Semigroup background, reducing total KV slots across the model while preserving exact token mass on **every** layer (`sum(bg_mass) + raw_tokens == matched_tokens`) with a single pass over Tier 2 NVMe `.pk8v4` files.
 
-### Hook D: `kq_mask` `log(m)` Bias Injection (`src/llama-kv-cache.cpp` -> `llama_kv_cache::set_input_kq_mask`)
+### Hook D: Attention Mask `log(m)` Bias Injection (`src/llama-kv-cache.cpp` -> `llama_kv_cache::set_input_attn_mask`)
 
-Inside `llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn)`:
+At the end of `llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn)`, after upstream has filled the mask `[n_kv, n_tokens / n_stream, 1, n_stream]` (F16 or F32, always in a host buffer, so it is edited in place):
 
 ```cpp
+// row i of the mask is token i of the ubatch, for any number of streams
 photon2::GgmlTensorView mask_view{};
-if (photon2::ggml_tensor_to_view(dst, &mask_view, host_mask.data())) {
-    for (uint32_t row = 0; row < ubatch->n_tokens; ++row) {
-        const int32_t sid = ubatch->seq_id[row][0];
-        photon2_hook->inject_kq_mask_bias(sid, /*layer_idx=*/0u, mask_view, 1u, row);
-    }
-    ggml_backend_tensor_set(dst, host_mask.data(), 0, host_mask.size());
-}
+mask_view.dtype = dst->type == GGML_TYPE_F16 ? photon2::GgmlKvDtype::F16 : photon2::GgmlKvDtype::F32;
+mask_view.ne[0] = n_kv;
+mask_view.ne[1] = n_tokens;
+mask_view.nb[0] = dst->nb[0];
+mask_view.nb[1] = dst->nb[1];
+mask_view.data  = dst->data;
+
+// one call per run [i0, i1) of tokens of the same sequence
+photon2_hook->inject_kq_mask_bias(seq_id, /*layer_idx=*/0, mask_view, i1 - i0, i0);
 ```
+
+The bias of layer 0 stands for all layers because the mask is shared. Masks that address a subset of cells through `attn_mask.rows` are skipped with a one-time warning, since the bias is addressed by cell.
 
 `apply_kq_mask_log_mass_bias` adds `log(mass_s)` only to finite visible Semigroup columns (`0.0f` for promoted raw tokens) and leaves `-INFINITY` causal/padding cells untouched, requiring **zero custom CUDA/Metal/Vulkan attention kernels**.
 
