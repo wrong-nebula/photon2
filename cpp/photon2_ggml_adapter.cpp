@@ -1599,7 +1599,6 @@ p2_status_t load_pk8v4_file(
     if (!fp) {
         return P2_ERR_IO;
     }
-    advise_file_dontneed(fp);
     if (std::fseek(fp, 0, SEEK_END) != 0) {
         std::fclose(fp);
         return P2_ERR_IO;
@@ -1615,7 +1614,6 @@ p2_status_t load_pk8v4_file(
     }
     std::vector<uint8_t> raw(static_cast<size_t>(sz));
     const size_t n_read = std::fread(raw.data(), 1u, raw.size(), fp);
-    advise_file_dontneed(fp);
     std::fclose(fp);
     if (n_read != raw.size()) {
         return P2_ERR_IO;

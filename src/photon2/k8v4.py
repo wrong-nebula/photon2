@@ -934,12 +934,10 @@ class NVMeK8V4Store:
                 self.misses += 1
                 return None
 
+            # Keep hot promoted evidence blocks warm in OS page cache on read (unlike bulk cold
+            # `put()` writes, which call `_advise_dontneed` to avoid page-cache bloat on 32K-1M spills).
             with open(entry.path, "rb") as f:
-                if self.bypass_os_page_cache:
-                    _advise_dontneed(f.fileno())
                 payload = f.read()
-                if self.bypass_os_page_cache:
-                    _advise_dontneed(f.fileno())
             tag = payload[:4]
             if tag == b"ENC1":
                 if self._aesgcm is None:

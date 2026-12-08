@@ -821,7 +821,27 @@ class ImplicitRadixCache:
                                 self._fps_superblock_cache.popitem(last=False)
                     background.extend(merged_sb)
             else:
-                parent_summary = semigroup_merge_many([n.compressed_leaf for n in group])
+                any_promoted = any(n.block_index in promoted_leaves for n in group)
+                cache_key = (
+                    tuple(n.rolling_hash for n in group),
+                    0,
+                    0,
+                )
+                with self._lock:
+                    parent_cached = self._fps_superblock_cache.get(cache_key)
+                    if parent_cached is not None:
+                        self._fps_superblock_cache.move_to_end(cache_key)
+                if parent_cached is not None:
+                    parent_summary = parent_cached[0]
+                else:
+                    parent_summary = semigroup_merge_many([n.compressed_leaf for n in group])
+                    with self._lock:
+                        self._fps_superblock_cache[cache_key] = (parent_summary,)
+                        while len(self._fps_superblock_cache) > 4096:
+                            self._fps_superblock_cache.popitem(last=False)
+                if not any_promoted:
+                    background.append(parent_summary)
+                    continue
                 residual: SemigroupSummary | None = parent_summary
                 for n in group:
                     leaf = promoted_leaves.get(n.block_index)

@@ -122,9 +122,15 @@ def compute_photon_sdpa(
     h_start = layer_idx * h_kv
     h_end = h_start + h_kv
 
-    # Preserve full FP32 precision on short-query / decode paths (`t_q <= 512`), eliminating
-    # unnecessary BF16/FP16 double-rounding of Semigroup summaries and dequantized k8v4 blocks.
-    kv_work_dtype = torch.float32 if t_q <= 512 else dtype
+    # On CUDA FP16/BF16 prefills (`t_q >= 8`), keep Q/K/V in native reduced precision so PyTorch
+    # dispatches to fused Tensor Core SDPA (which accumulates QK^T and softmax in FP32 internally)
+    # at 2x lower VRAM/PCIe bandwidth. Keep pure FP32 on CPU, FP32 models, and short decode (`t_q < 8`).
+    use_fused_cuda_sdpa = (
+        device.type == "cuda"
+        and dtype in (torch.float16, torch.bfloat16)
+        and t_q >= 8
+    )
+    kv_work_dtype = dtype if (use_fused_cuda_sdpa or t_q > 512) else torch.float32
 
     # 1. Compressed Semigroup background slots with log-mass attention bias + bg_gate
     n_bg = len(bg_summaries)
@@ -202,10 +208,9 @@ def compute_photon_sdpa(
     # Fast Path 2: Tiled O(tile * T_k) SDPA for long joint / SWA / KVA prefills (32K-128K safe!)
     if t_q > 512:
         out_chunks: list[torch.Tensor] = []
-        # When Semigroup log(m) background slots are present and total_k is compact (e.g. KVA
-        # split prefill or warm fork), compute tiled FP32 softmax so BF16's 7-bit mantissa never
-        # quantizes `log(m_s) + bg_gate` partition biases.
-        if n_bg > 0 and total_k <= 4096:
+        # Only fall back to tiled FP32 matmul when BF16's 7-bit mantissa would quantize Semigroup
+        # log(m) biases; FP16 (10-bit mantissa) and pure-causal paths stay on fused Tensor Core SDPA.
+        if dtype == torch.bfloat16 and n_bg > 0 and total_k <= 4096:
             tile_size = 128
             k_f32_t = k_all.float().transpose(-2, -1)
             v_f32 = v_all.float()
@@ -230,6 +235,21 @@ def compute_photon_sdpa(
                     )
                 )
         out = torch.cat(out_chunks, dim=2)
+        last_bias = _build_tile_bias(t_q - 1, t_q, out_dtype=torch.float32)
+        last_scores = torch.matmul(q[:, :, -1:, :].float(), k_all.float().transpose(-2, -1)) * scale + last_bias
+        last_probs = F.softmax(last_scores, dim=-1)[:, :, 0, :]
+    elif use_fused_cuda_sdpa:
+        # Fused Tensor Core SDPA for CUDA warm Fork-on-Query (`8 <= t_q <= 512`):
+        # avoids materializing FP32 `(B, H_q, t_q, total_k)` scores/probs while retaining
+        # internal FP32 softmax accumulation inside CUDA SDPA + exact FP32 last-row telemetry.
+        bias_all = _build_tile_bias(0, t_q, out_dtype=dtype)
+        out = F.scaled_dot_product_attention(
+            q,
+            k_all,
+            v_all,
+            attn_mask=bias_all,
+            scale=scale,
+        )
         last_bias = _build_tile_bias(t_q - 1, t_q, out_dtype=torch.float32)
         last_scores = torch.matmul(q[:, :, -1:, :].float(), k_all.float().transpose(-2, -1)) * scale + last_bias
         last_probs = F.softmax(last_scores, dim=-1)[:, :, 0, :]
@@ -731,16 +751,28 @@ class Photon2AttentionProxy(nn.Module):
             ctx.promoted_blocks_possible += len(ctx.scratchpad.promoted_block_indices)
             ctx.promoted_blocks_transferred += len(selected_blocks)
 
-            prom_dtype = torch.float32 if seq_len <= 512 else q.dtype
+            use_fused_cuda = (
+                device.type == "cuda"
+                and q.dtype in (torch.float16, torch.bfloat16)
+                and seq_len >= 8
+            )
+            prom_dtype = q.dtype if (use_fused_cuda or seq_len > 512) else torch.float32
             h_start = self.layer_idx * self.n_kv_heads
             h_end = h_start + self.n_kv_heads
+            k_slices: list[np.ndarray] = []
+            v_slices: list[np.ndarray] = []
             for blk_idx in selected_blocks:
                 pair = ctx.scratchpad.promoted_raw_kv.get(blk_idx)
                 if pair is None:
                     continue
                 k_np, v_np = pair
-                k_t = torch.from_numpy(k_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=prom_dtype)
-                v_t = torch.from_numpy(v_np[h_start:h_end]).unsqueeze(0).to(device=device, dtype=prom_dtype)
+                k_slices.append(k_np[h_start:h_end])
+                v_slices.append(v_np[h_start:h_end])
+            if k_slices:
+                k_cat_np = k_slices[0] if len(k_slices) == 1 else np.concatenate(k_slices, axis=1)
+                v_cat_np = v_slices[0] if len(v_slices) == 1 else np.concatenate(v_slices, axis=1)
+                k_t = torch.from_numpy(k_cat_np).unsqueeze(0).to(device=device, dtype=prom_dtype)
+                v_t = torch.from_numpy(v_cat_np).unsqueeze(0).to(device=device, dtype=prom_dtype)
                 promoted_tensors.append((k_t, v_t))
         if ctx.kva_bg_summaries:
             bg_list.extend(ctx.kva_bg_summaries)
