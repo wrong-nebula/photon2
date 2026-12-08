@@ -80,3 +80,42 @@ jobs:
           photon2 bench
           photon2 live-smoke --dry-run
           photon2 eval
+
+  sanitizers:
+    name: sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=all
+          - name: tsan
+            flags: -fsanitize=thread
+    env:
+      CC: gcc
+      CXX: g++
+      ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # libtsan aborts with "unexpected memory mapping" when the kernel uses
+      # more than 28 bits of mmap ASLR entropy.
+      - name: Cap mmap ASLR entropy for TSan
+        if: matrix.name == 'tsan'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      # No CMAKE_BUILD_TYPE on purpose: -O2 -g without NDEBUG. The targets add
+      # -Wall -Wextra -Werror themselves.
+      - name: Build C11 core + C++17 adapter and hook with ${{ matrix.name }}
+        run: |
+          cmake -S cpp -B "$RUNNER_TEMP/photon2-san" -DPHOTON2_BUILD_SHARED=OFF \
+            -DCMAKE_C_FLAGS="-O2 -g -fno-omit-frame-pointer ${{ matrix.flags }}" \
+            -DCMAKE_CXX_FLAGS="-O2 -g -fno-omit-frame-pointer ${{ matrix.flags }}"
+          cmake --build "$RUNNER_TEMP/photon2-san" --parallel
+
+      - name: Run test_ggml_adapter and test_llama_hook under ${{ matrix.name }}
+        run: ctest --test-dir "$RUNNER_TEMP/photon2-san" --output-on-failure

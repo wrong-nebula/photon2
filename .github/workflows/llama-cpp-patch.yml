@@ -1,0 +1,66 @@
+name: llama.cpp patch check
+
+# Verifies that cpp/patches/llama_cpp_photon2.patch still applies to upstream
+# ggml-org/llama.cpp and that the patched `llama` target compiles with
+# -DLLAMA_PHOTON2=ON. Kept out of ci.yml so upstream drift shows up here
+# instead of failing unrelated pushes.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cpp/**"
+      - "csrc/**"
+      - "include/**"
+      - ".github/workflows/llama-cpp-patch.yml"
+  pull_request:
+    paths:
+      - "cpp/**"
+      - "csrc/**"
+      - "include/**"
+      - ".github/workflows/llama-cpp-patch.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "ggml-org/llama.cpp branch, tag or commit to check against"
+        required: false
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  patch-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check out upstream ggml-org/llama.cpp
+        uses: actions/checkout@v5
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ inputs.llama_ref || 'master' }}
+          path: llama.cpp
+
+      - name: Record upstream commit
+        run: |
+          git -C llama.cpp log -1 --format='Checked against ggml-org/llama.cpp %H (%cs)' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry-run patch against upstream
+        run: bash cpp/scripts/apply_to_llama_cpp.sh --check llama.cpp
+
+      # --copy, not the default symlink: the llama.cpp checkout lives inside
+      # this workspace, so a symlink to the photon2 root would be a cycle.
+      - name: Apply patch and vendor photon2 sources
+        run: bash cpp/scripts/apply_to_llama_cpp.sh --copy llama.cpp
+
+      - name: Compile patched llama target with LLAMA_PHOTON2=ON
+        run: |
+          cmake -S llama.cpp -B "$RUNNER_TEMP/llama-build" -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_PHOTON2=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF
+          cmake --build "$RUNNER_TEMP/llama-build" --target llama --parallel

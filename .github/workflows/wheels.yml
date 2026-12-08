@@ -1,24 +1,63 @@
 name: Build & Publish Wheels
 
+# Every push to main and every pull request builds and verifies the sdist and
+# wheels (no publishing), so packaging breakage is caught before a tag exists.
+# A v* tag push additionally attaches them to the GitHub Release and publishes
+# to PyPI. Running this manually with `tag` set rebuilds that tag and attaches
+# any missing artifacts to its existing GitHub Release (no PyPI upload).
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
+  pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to rebuild and attach to its GitHub Release (e.g. v0.2.0). Empty = build-only dry run."
+        required: false
+        default: ""
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
 
 jobs:
   build-sdist:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Check release tag against pyproject.toml and cpp/CMakeLists.txt
+        if: env.RELEASE_TAG != ''
+        run: |
+          python - <<'PY'
+          import os, re, sys, tomllib
+          tag = os.environ["RELEASE_TAG"]
+          with open("pyproject.toml", "rb") as fh:
+              py_version = tomllib.load(fh)["project"]["version"]
+          with open("cpp/CMakeLists.txt", encoding="utf-8") as fh:
+              found = re.search(r"project\(photon2_ggml\s+VERSION\s+([0-9.]+)", fh.read())
+          cmake_version = found.group(1) if found else None
+          base_version = re.match(r"[0-9]+(\.[0-9]+)*", py_version).group(0)
+          errors = []
+          if tag != f"v{py_version}":
+              errors.append(f"tag {tag} != v{py_version} (pyproject.toml)")
+          if cmake_version != base_version:
+              errors.append(f"cpp/CMakeLists.txt VERSION {cmake_version} != {base_version} (pyproject.toml)")
+          for err in errors:
+              print(f"::error::{err}")
+          sys.exit(1 if errors else 0)
+          PY
 
       - name: Build source distribution
         run: |
@@ -50,6 +89,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -95,7 +136,9 @@ jobs:
           twine check --strict dist/*.whl
           python -m venv /tmp/wheel-verify
           /tmp/wheel-verify/bin/pip install --upgrade pip
-          /tmp/wheel-verify/bin/pip install dist/*.whl pytest
+          # The [crypto] extra is required: the suite exercises AES-256-GCM
+          # NVMe storage, which raises without `cryptography`.
+          /tmp/wheel-verify/bin/pip install "$(ls dist/*.whl)[crypto]" pytest
           (
             cd /tmp/wheel-verify
             /tmp/wheel-verify/bin/python -c "import photon2, photon2.native as n; assert 'site-packages' in photon2.__file__; assert n.native_available(), 'native library not loaded'"
@@ -108,6 +151,56 @@ jobs:
         with:
           name: photon2-wheel-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.whl
+
+  github-release:
+    needs: [build-sdist, build-wheels]
+    if: ${{ inputs.tag != '' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download all built distributions
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Extract this version's section from CHANGELOG.md
+        run: |
+          awk -v ver="${RELEASE_TAG#v}" '
+            index($0, "## [" ver "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          wc -l "$RUNNER_TEMP/release-notes.md"
+
+      # An existing release keeps its notes and any asset already attached
+      # under the same file name; only missing files are added.
+      - name: Create the release or attach missing artifacts
+        run: |
+          ls -lh dist/
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            existing="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+            for f in dist/*; do
+              if grep -Fxq "$(basename "$f")" <<<"$existing"; then
+                echo "::notice::$(basename "$f") is already attached to $RELEASE_TAG, left as is"
+              else
+                gh release upload "$RELEASE_TAG" "$f"
+              fi
+            done
+          elif [ -s "$RUNNER_TEMP/release-notes.md" ]; then
+            gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi
 
   publish-pypi:
     needs: [build-sdist, build-wheels]
