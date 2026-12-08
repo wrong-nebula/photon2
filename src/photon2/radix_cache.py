@@ -393,7 +393,9 @@ class ImplicitRadixCache:
                 )
 
             tmp_npz = npz_path.with_suffix(".tmp.npz")
-            np.savez_compressed(
+            # Use uncompressed .npz: float32 KV summary mantissas are high-entropy and zlib
+            # spends ~1.6s at 32K for ~10% reduction, blocking warm TTFT unnecessarily.
+            np.savez(
                 tmp_npz,
                 k_summaries=np.stack(k_list, axis=0),
                 v_summaries=np.stack(v_list, axis=0),
@@ -701,7 +703,7 @@ class ImplicitRadixCache:
                     if self.rope_layout in (RoPELayout.PRE_ROPE, RoPELayout.NOPE)
                     else blk.rolling_hash
                 )
-                stored_on_ssd = self.ssd_store.put(k8v4_key, k8v4_blk, now=ts)
+                stored_on_ssd = self.ssd_store.put(k8v4_key, k8v4_blk, now=ts, save_index=False)
                 if self.rope_layout in (RoPELayout.PRE_ROPE, RoPELayout.NOPE):
                     self._content_k8v4_keys[blk.content_hash] = k8v4_key
 
@@ -749,8 +751,10 @@ class ImplicitRadixCache:
                 cur = node
                 committed_any = True
 
-            if committed_any and save_manifest:
-                self.save_manifest()
+            if committed_any:
+                self.ssd_store.flush_index()
+                if save_manifest:
+                    self.save_manifest()
             return cur
 
     def _load_raw_kv_for_node(

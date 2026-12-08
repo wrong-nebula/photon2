@@ -857,7 +857,19 @@ class NVMeK8V4Store:
         except OSError:
             pass
 
-    def put(self, key: str, block: K8V4Block, *, now: float | None = None) -> bool:
+    def flush_index(self) -> None:
+        """Persist the SSD LRU metadata index atomically to disk."""
+        with self._lock:
+            self._save_index()
+
+    def put(
+        self,
+        key: str,
+        block: K8V4Block,
+        *,
+        now: float | None = None,
+        save_index: bool = True,
+    ) -> bool:
         """Persist a `K8V4Block` to SSD (no-op returning False under ZDR mode)."""
         if self.zdr or self.cache_dir is None:
             return False
@@ -898,7 +910,8 @@ class NVMeK8V4Store:
             )
             self._used_bytes += sz
             self.writes += 1
-            self._save_index()
+            if save_index:
+                self._save_index()
             return True
 
     def contains(self, key: str, *, now: float | None = None) -> bool:
