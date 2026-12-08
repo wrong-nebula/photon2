@@ -9,6 +9,9 @@ All notable changes to `photon2` (`IPC-PHOTON v1`) are documented in this file.
   - The `log(m)` bias of a pooled cell is stored in the cell (`llama_kv_cell_ext::bias`) and written into the attention mask where upstream writes 0. This replaces the per-sequence bias table of the earlier patch, which skipped `kv_rows` masks and could apply a stale bias to a reused cell.
   - `LlamaPhoton2Hook` gains `plan_prefix_restore()`, `restored_cell_layout()`, `write_restored_kv()` and `set_retrieval_options()`; `restore_prefix_for_slot()` is unchanged for callers.
   - New `photon2-llama-e2e` driver ([`cpp/llama_e2e/`](cpp/llama_e2e/photon2_llama_e2e.cpp)), run on `stories15M-q4_0.gguf` (CPU and Metal): a restore of all blocks as raw cells gives mean KL 0.014 against the exact prefix, where no prefix gives 3.78. One small model only; no frontend flag and no benchmark yet.
+- **Needle question answering on a chat model ([`cpp/LLAMA_CPP_INTEGRATION.md`](cpp/LLAMA_CPP_INTEGRATION.md), section 4):**
+  - New `photon2-llama-needle` driver with a document and question files ([`cpp/llama_e2e/data/`](cpp/llama_e2e/data/make_needle_doc.py)); `photon2_commit_prefix()` now passes the text of each leaf block to the evidence index.
+  - `Qwen2.5-0.5B-Instruct` (`q4_k_m`, Metal), 5,088-token prefix: restored in 294 cells it answers 8 of 8 questions asked in the words of the document (mean KL 0.018 against the exact prefix). Asked in other words, the block with the fact is picked for 5 of 8, and a fact in a block that was not picked is lost: pooled cells alone give the same result as no prefix.
 - **Verification:** `12/12` C++17 suites (new: restored cell layout), ASan/UBSan and TSan clean.
 
 ## [0.2.0] - 2026-12-08

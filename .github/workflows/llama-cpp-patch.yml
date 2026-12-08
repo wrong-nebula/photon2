@@ -107,7 +107,8 @@ jobs:
         run: |
           echo "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  $RUNNER_TEMP/stories15M-q4_0.gguf" \
             | sha256sum -c -
-          cmake --build "$RUNNER_TEMP/llama-build" --target photon2-llama-e2e --parallel "$(nproc)"
+          # photon2-llama-needle needs a chat model, so it is only compiled here
+          cmake --build "$RUNNER_TEMP/llama-build" --target photon2-llama-e2e photon2-llama-needle --parallel "$(nproc)"
           for args in "" "--kv-unified" "--flash off"; do
             echo "::group::photon2-llama-e2e $args"
             # shellcheck disable=SC2086

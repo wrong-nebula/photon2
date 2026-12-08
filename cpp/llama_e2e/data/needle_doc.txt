@@ -1,0 +1,141 @@
+Halvard Ridge Station: Handbook for the Winter Crew
+
+This handbook is read by every member of the winter crew before the last vessel leaves. It is kept short on purpose. Where it is silent, ask the station leader.
+
+Section 1. Power
+Loads above 16 kilowatts are logged by the duty engineer and reviewed at the end of the week. Battery strings are balanced on Friday, and the hall stays closed to visitors while the work goes on. Portable heaters are not allowed in the bunk rooms, because they upset the load forecast. The duty engineer writes the state of charge on the board by the canteen door every morning. A fault on the west feeder trips the laundry and the workshop before anything in the living quarters. The main array feeds the battery hall through two inverters, and only one of them may be serviced at a time.
+
+Section 2. Science
+Instruments on the roof are brushed free of rime on Wednesday, more often after a storm. Samples for the mainland are packed in the grey crates, which fit the hold of every vessel. Balloon launches are at noon and at midnight, and the data is sent on before the next one. The passphrase for the seismic archive is copper-heron-37. Ice cores are logged the hour they are drilled, with depth, length and the initials of the driller. Visitors to the laboratories wear the blue overshoes kept in the box by the inner door. A notebook that leaves the station is copied first, and the copy stays in the library.
+
+Section 3. Science
+A notebook that leaves the station is copied first, and the copy stays in the library. Samples for the mainland are packed in the grey crates, which fit the hold of every vessel. Balloon launches are at noon and at midnight, and the data is sent on before the next one. Ice cores are logged the hour they are drilled, with depth, length and the initials of the driller. The passphrase for the telemetry uplink is amber-falcon-92. Visitors to the laboratories wear the blue overshoes kept in the box by the inner door. Instruments on the roof are brushed free of rime on Sunday, more often after a storm.
+
+Section 4. Kitchen
+Fresh vegetables from the greenhouse are used first, and tins are kept for the weeks between vessels. Leftovers are labelled with the day they were made and thrown out after three days. Bread is baked before breakfast, so the ovens are warm when the first shift comes in. Each crew member takes a turn at the dishes, 55 days in a row, as listed on the rota.
+
+Section 5. Safety
+Whoever finds a door iced shut tells the watch, so that the hinges can be warmed before night. Fire drills are held without warning, about 10 times each season. Nobody leaves the fence line alone, and every party carries a sled with a tent and a stove. The first aid cabinet in each corridor is sealed with a paper strip, and a broken strip is reported. Extinguishers are weighed on Saturday, and any that has lost pressure is swapped at once.
+
+Section 6. Vehicles
+No vehicle carries more than 28 people, including the driver. Each vehicle has a card that lists its last service and the name of the mechanic. The tracked carrier is warmed for a quarter of an hour before it moves, whatever the hurry. A carrier that has broken through thin ice is left where it stands until the mechanic has seen it. Loads are tied down by two people, and the second one checks the knots of the first.
+
+Section 7. Supplies
+Requests for the next vessel are handed in by Tuesday, so that the list can be radioed in good time. The survey vessel North Wren is due on the 27th of January. Empty drums are crushed and stored behind the shed until they can be shipped out. Stores are counted when a vessel has left and again half way to the next one. Crates are stacked no more than 56 high, with the heaviest at the bottom.
+
+Section 8. Safety
+Whoever finds a door iced shut tells the watch, so that the hinges can be warmed before night. Ropes between the buildings are strung as soon as visibility drops below the length of the yard. Extinguishers are weighed on Friday, and any that has lost pressure is swapped at once. Fire drills are held without warning, about 42 times each season. Nobody leaves the fence line alone, and every party carries a sled with a tent and a stove. The access code for the machine shop is 5591. The first aid cabinet in each corridor is sealed with a paper strip, and a broken strip is reported.
+
+Section 9. Vehicles
+Each vehicle has a card that lists its last service and the name of the mechanic. Spare drill bits are kept in locker C-17 of the machine shop. Fuel for the sleds is drawn from the green drums, never from the tank that serves the heaters. The tracked carrier is warmed for a quarter of an hour before it moves, whatever the hurry. A carrier that has broken through thin ice is left where it stands until the mechanic has seen it. Loads are tied down by two people, and the second one checks the knots of the first. No vehicle carries more than 6 people, including the driver.
+
+Section 10. Supplies
+Anything taken from the store is entered in the ledger by the person who takes it. Spare parts for the heaters are kept apart from the rest, on the shelves nearest the door. Empty drums are crushed and stored behind the shed until they can be shipped out. The fuel tanker Grey Petrel is due on the 2nd of May. Stores are counted when a vessel has left and again half way to the next one.
+
+Section 11. Power
+The duty engineer writes the state of charge on the board by the canteen door every morning. Portable heaters are not allowed in the bunk rooms, because they upset the load forecast. Loads above 9 kilowatts are logged by the duty engineer and reviewed at the end of the week. A fault on the west feeder trips the laundry and the workshop before anything in the living quarters. The main array feeds the battery hall through two inverters, and only one of them may be serviced at a time.
+
+Section 12. Water
+Grey water from the kitchen goes to the greenhouse loop and never back to the drinking supply. The filters of the drinking supply have to be replaced every 90 days. Anyone who notices a metallic taste reports it to the duty engineer the same day. The pump house is checked for ice on Wednesday, even when the forecast is mild. Meltwater is drawn from the upper tank, settled for a night and then passed through the sand beds.
+
+Section 13. Vehicles
+Tracks are checked for tension on Friday, and the result goes into the shed log. The crane in Bay 2 runs on the hydraulic fluid HV46. Fuel for the sleds is drawn from the green drums, never from the tank that serves the heaters. The tracked carrier is warmed for a quarter of an hour before it moves, whatever the hurry. No vehicle carries more than 17 people, including the driver.
+
+Section 14. Radio
+A written log of every contact is kept, with the time, the station called and the name of the operator. Handheld sets are charged in the rack by the door and signed out for any trip beyond the fence. The radio room is staffed from six in the morning until the evening weather bulletin has been read back. The supply vessels listen on 157.100 MHz. If the main set fails, the operator moves to the spare in the survey office and repeats the last message. The antenna mast is lowered when gusts above 47 knots are forecast.
+
+Section 15. Radio
+Routine traffic is kept short, and personal calls wait until the scheduled window on Thursday. The emergency channel of the station is 156.425 MHz. Field parties call in at noon and again before they turn back. The radio room is staffed from six in the morning until the evening weather bulletin has been read back. Handheld sets are charged in the rack by the door and signed out for any trip beyond the fence.
+
+Section 16. Kitchen
+Fresh vegetables from the greenhouse are used first, and tins are kept for the weeks between vessels. The cook this season is Marit Solheim. Allergies are written on the card inside the pantry door, and new arrivals add theirs on the first day. Bread is baked before breakfast, so the ovens are warm when the first shift comes in. The cook posts the menu for the week on Sunday and takes requests until that evening. The cold store is opened as seldom as possible, and never left with the inner door ajar.
+
+Section 17. Science
+Balloon launches are at noon and at midnight, and the data is sent on before the next one. Ice cores are logged the hour they are drilled, with depth, length and the initials of the driller. The magnetometer hut is a quiet zone, and nothing made of steel is carried within 12 metres of it. Samples for the mainland are packed in the grey crates, which fit the hold of every vessel. Instruments on the roof are brushed free of rime on Tuesday, more often after a storm. Spare core barrels are kept in locker D-21 of the drill hut. Visitors to the laboratories wear the blue overshoes kept in the box by the inner door.
+
+Section 18. Quarters
+Anyone who feels unwell tells the watch, even at night and even if it seems minor. Quiet hours begin when the generator note drops in the evening and end with the breakfast bell. The library is open at all hours, and a book is returned before another one is taken. Bunks are assigned by the station leader, and swaps are entered in the book in the hall.
+
+Section 19. Safety
+The muster point is the vehicle shed, or the canteen if the shed itself is on fire. The access code for the seed vault is 2086. The first aid cabinet in each corridor is sealed with a paper strip, and a broken strip is reported. Whoever finds a door iced shut tells the watch, so that the hinges can be warmed before night. Nobody leaves the fence line alone, and every party carries a sled with a tent and a stove. Ropes between the buildings are strung as soon as visibility drops below the length of the yard.
+
+Section 20. Quarters
+Bunks are assigned by the station leader, and swaps are entered in the book in the hall. Quiet hours begin when the generator note drops in the evening and end with the breakfast bell. The station leader this season is Tomas Eklund. Anyone who feels unwell tells the watch, even at night and even if it seems minor. The library is open at all hours, and a book is returned before another one is taken. Boots stay in the porch, where the racks have room for 41 pairs. Laundry is done by corridor, the east corridor on Sunday and the west one the day after.
+
+Section 21. Supplies
+Empty drums are crushed and stored behind the shed until they can be shipped out. The resupply vessel Kestrel Arrow is due on the 14th of March. Requests for the next vessel are handed in by Friday, so that the list can be radioed in good time. Anything taken from the store is entered in the ledger by the person who takes it. Stores are counted when a vessel has left and again half way to the next one. Spare parts for the heaters are kept apart from the rest, on the shelves nearest the door.
+
+Section 22. Radio
+Handheld sets are charged in the rack by the door and signed out for any trip beyond the fence. If the main set fails, the operator moves to the spare in the survey office and repeats the last message. The antenna mast is lowered when gusts above 23 knots are forecast. The radio room is staffed from six in the morning until the evening weather bulletin has been read back. The weather bulletin is read on 162.550 MHz. A written log of every contact is kept, with the time, the station called and the name of the operator. Field parties call in at noon and again before they turn back.
+
+Section 23. Radio
+The radio room is staffed from six in the morning until the evening weather bulletin has been read back. If the main set fails, the operator moves to the spare in the survey office and repeats the last message. A written log of every contact is kept, with the time, the station called and the name of the operator. Routine traffic is kept short, and personal calls wait until the scheduled window on Thursday. The antenna mast is lowered when gusts above 23 knots are forecast. Field parties call in at noon and again before they turn back.
+
+Section 24. Kitchen
+Bread is baked before breakfast, so the ovens are warm when the first shift comes in. Allergies are written on the card inside the pantry door, and new arrivals add theirs on the first day. Leftovers are labelled with the day they were made and thrown out after three days. The cold store is opened as seldom as possible, and never left with the inner door ajar. Fresh vegetables from the greenhouse are used first, and tins are kept for the weeks between vessels. The cook posts the menu for the week on Thursday and takes requests until that evening.
+
+Section 25. Power
+The main array feeds the battery hall through two inverters, and only one of them may be serviced at a time. Battery strings are balanced on Tuesday, and the hall stays closed to visitors while the work goes on. When the wind stays below the cut-in speed for more than a day, the heating in the storage wing is lowered first. A fault on the west feeder trips the laundry and the workshop before anything in the living quarters. The main generator in Bay 1 runs on arctic diesel. Portable heaters are not allowed in the bunk rooms, because they upset the load forecast. The duty engineer writes the state of charge on the board by the canteen door every morning.
+
+Section 26. Safety
+Whoever finds a door iced shut tells the watch, so that the hinges can be warmed before night. The muster point is the vehicle shed, or the canteen if the shed itself is on fire. Fire drills are held without warning, about 59 times each season. The access code for the cryogenics lab is 7314. The first aid cabinet in each corridor is sealed with a paper strip, and a broken strip is reported. Nobody leaves the fence line alone, and every party carries a sled with a tent and a stove. Ropes between the buildings are strung as soon as visibility drops below the length of the yard.
+
+Section 27. Radio
+Handheld sets are charged in the rack by the door and signed out for any trip beyond the fence. The passphrase for the satellite modem is slate-otter-58. The radio room is staffed from six in the morning until the evening weather bulletin has been read back. If the main set fails, the operator moves to the spare in the survey office and repeats the last message. A written log of every contact is kept, with the time, the station called and the name of the operator. The antenna mast is lowered when gusts above 54 knots are forecast. Routine traffic is kept short, and personal calls wait until the scheduled window on Thursday.
+
+Section 28. Quarters
+Bunks are assigned by the station leader, and swaps are entered in the book in the hall. Boots stay in the porch, where the racks have room for 10 pairs. The library is open at all hours, and a book is returned before another one is taken. Anyone who feels unwell tells the watch, even at night and even if it seems minor.
+
+Section 29. Supplies
+Empty drums are crushed and stored behind the shed until they can be shipped out. Spare parts for the heaters are kept apart from the rest, on the shelves nearest the door. The quartermaster keeps a short list of things that must never run out, and checks it every week. Stores are counted when a vessel has left and again half way to the next one.
+
+Section 30. Weather
+Whiteout drills are run in the yard, with the fence as the limit. The observer reads the instruments every three hours and enters the values before doing anything else. Forecasts from the mainland arrive with the evening traffic and are pinned beside the menu. Snow is cleared from the roof hatches on Saturday, and after every heavy fall. Outdoor work stops when the wind chill falls below minus 35 degrees.
+
+Section 31. Vehicles
+Each vehicle has a card that lists its last service and the name of the mechanic. The tracked carrier is warmed for a quarter of an hour before it moves, whatever the hurry. Spare track pins are kept in locker A-04 of the vehicle shed. Loads are tied down by two people, and the second one checks the knots of the first. No vehicle carries more than 56 people, including the driver. Tracks are checked for tension on Wednesday, and the result goes into the shed log. A carrier that has broken through thin ice is left where it stands until the mechanic has seen it.
+
+Section 32. Quarters
+Anyone who feels unwell tells the watch, even at night and even if it seems minor. The medical officer this season is Dr. Ilse Brandvold. Quiet hours begin when the generator note drops in the evening and end with the breakfast bell. The library is open at all hours, and a book is returned before another one is taken. Boots stay in the porch, where the racks have room for 30 pairs.
+
+Section 33. Water
+Showers are limited to 21 minutes while the lower tank is below the red line. The valve wheel by the boiler is painted yellow so that it can be found in poor light. Anyone who notices a metallic taste reports it to the duty engineer the same day. The sand beds have to be raked every 15 days. Grey water from the kitchen goes to the greenhouse loop and never back to the drinking supply. The pump house is checked for ice on Wednesday, even when the forecast is mild. Samples from both tanks are sealed, labelled and kept cold until the next vessel can take them.
+
+Section 34. Kitchen
+Bread is baked before breakfast, so the ovens are warm when the first shift comes in. Leftovers are labelled with the day they were made and thrown out after three days. Each crew member takes a turn at the dishes, 20 days in a row, as listed on the rota. Allergies are written on the card inside the pantry door, and new arrivals add theirs on the first day.
+
+Section 35. Safety
+The muster point is the vehicle shed, or the canteen if the shed itself is on fire. Extinguishers are weighed on Thursday, and any that has lost pressure is swapped at once. The first aid cabinet in each corridor is sealed with a paper strip, and a broken strip is reported. Ropes between the buildings are strung as soon as visibility drops below the length of the yard.
+
+Section 36. Vehicles
+Loads are tied down by two people, and the second one checks the knots of the first. Tracks are checked for tension on Wednesday, and the result goes into the shed log. Each vehicle has a card that lists its last service and the name of the mechanic. No vehicle carries more than 44 people, including the driver. A carrier that has broken through thin ice is left where it stands until the mechanic has seen it.
+
+Section 37. Science
+The magnetometer hut is a quiet zone, and nothing made of steel is carried within 51 metres of it. Ice cores are logged the hour they are drilled, with depth, length and the initials of the driller. Balloon launches are at noon and at midnight, and the data is sent on before the next one. Instruments on the roof are brushed free of rime on Sunday, more often after a storm. Samples for the mainland are packed in the grey crates, which fit the hold of every vessel. Visitors to the laboratories wear the blue overshoes kept in the box by the inner door.
+
+Section 38. Power
+A fault on the west feeder trips the laundry and the workshop before anything in the living quarters. When the wind stays below the cut-in speed for more than a day, the heating in the storage wing is lowered first. Battery strings are balanced on Thursday, and the hall stays closed to visitors while the work goes on. The backup generator in Bay 3 runs on the biodiesel blend B20. The main array feeds the battery hall through two inverters, and only one of them may be serviced at a time.
+
+Section 39. Supplies
+The quartermaster keeps a short list of things that must never run out, and checks it every week. Anything taken from the store is entered in the ledger by the person who takes it. Spare parts for the heaters are kept apart from the rest, on the shelves nearest the door. Crates are stacked no more than 8 high, with the heaviest at the bottom.
+
+Section 40. Weather
+Forecasts from the mainland arrive with the evening traffic and are pinned beside the menu. A storm warning is announced in the canteen and chalked on the board in the porch. Whiteout drills are run in the yard, with the fence as the limit. Outdoor work stops when the wind chill falls below minus 32 degrees.
+
+Section 41. Power
+A fault on the west feeder trips the laundry and the workshop before anything in the living quarters. Loads above 44 kilowatts are logged by the duty engineer and reviewed at the end of the week. When the wind stays below the cut-in speed for more than a day, the heating in the storage wing is lowered first. The duty engineer writes the state of charge on the board by the canteen door every morning.
+
+Section 42. Water
+Anyone who notices a metallic taste reports it to the duty engineer the same day. The pump house is checked for ice on Monday, even when the forecast is mild. Meltwater is drawn from the upper tank, settled for a night and then passed through the sand beds. Showers are limited to 46 minutes while the lower tank is below the red line.
+
+Section 43. Radio
+The radio room is staffed from six in the morning until the evening weather bulletin has been read back. The antenna mast is lowered when gusts above 38 knots are forecast. Routine traffic is kept short, and personal calls wait until the scheduled window on Monday. Field parties call in at noon and again before they turn back. Handheld sets are charged in the rack by the door and signed out for any trip beyond the fence.
+
+Section 44. Water
+Samples from both tanks are sealed, labelled and kept cold until the next vessel can take them. The water reclamation unit has to be flushed every 40 days. The valve wheel by the boiler is painted yellow so that it can be found in poor light. Showers are limited to 50 minutes while the lower tank is below the red line. Grey water from the kitchen goes to the greenhouse loop and never back to the drinking supply.
+
+Section 45. Radio
+The antenna mast is lowered when gusts above 34 knots are forecast. Routine traffic is kept short, and personal calls wait until the scheduled window on Monday. The access code for the radio room is 9402. The radio room is staffed from six in the morning until the evening weather bulletin has been read back. A written log of every contact is kept, with the time, the station called and the name of the operator.
+
+Section 46. Vehicles
+The tracked carrier is warmed for a quarter of an hour before it moves, whatever the hurry. Loads are tied down by two people, and the second one checks the knots of the first. A carrier that has broken through thin ice is left where it stands until the mechanic has seen it. No vehicle carries more than 24 people, including the driver. Fuel for the sleds is drawn from the green drums, never from the tank that serves the heaters.

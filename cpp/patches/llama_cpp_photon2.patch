@@ -52,7 +52,7 @@ index 426c487..d98e7ea 100644
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..a42f34c 100644
+index 4485e44..044b604 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -14,6 +14,11 @@
@@ -67,7 +67,7 @@ index 4485e44..a42f34c 100644
  #include <algorithm>
  #include <cinttypes>
  #include <cmath>
-@@ -5125,6 +5130,306 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -5125,6 +5130,319 @@ int llama_context::decode(const llama_batch & batch_inp) {
      return decode(*compat.batch_ext);
  }
  
@@ -291,9 +291,22 @@ index 4485e44..a42f34c 100644
 +        }
 +    }
 +
++    // the text of each leaf block, so that the blocks for a query can be picked by its text as well
++    const auto & vocab = model.vocab;
++
++    std::vector<std::string> block_texts(n_blocks);
++    for (uint32_t b = 0; b < n_blocks; ++b) {
++        for (uint32_t t = 0; t < block_size; ++t) {
++            const llama_token tok = tokens[(size_t) b*block_size + t];
++            if (tok >= 0 && (uint32_t) tok < vocab.n_tokens()) {
++                block_texts[b] += vocab.token_to_piece(tok);
++            }
++        }
++    }
++
 +    const p2_radix_node_t * tip = nullptr;
 +
-+    const p2_status_t st = photon2_hook->commit_evaluated_prefix(ns_hash, tokens, n_tokens, nullptr, &tip);
++    const p2_status_t st = photon2_hook->commit_evaluated_prefix(ns_hash, tokens, n_tokens, &block_texts, &tip);
 +
 +    // drop the blocks that were captured past the end of the committed prefix
 +    photon2_hook->bridge().clear_staged_blocks();

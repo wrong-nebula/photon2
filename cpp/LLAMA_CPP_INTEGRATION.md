@@ -12,7 +12,7 @@ This directory provides a **zero-dependency C11 + C++17** upstream integration l
 | `scripts/apply_to_llama_cpp.sh` | One-command helper to symlink/copy `photon2` into `<llama.cpp>/third_party/photon2` and apply (or `--check` / `--reverse`) the patch. |
 | `CMakeLists.txt` | Builds static & shared `libphoton2_ggml` (`photon2::ggml`) + CTest targets `test_ggml_adapter` and `test_llama_hook`. |
 | `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (12 test suites total, verified under ASan/UBSan & TSan). |
-| `llama_e2e/` | `photon2-llama-e2e`: end-to-end check against a real GGUF model. Builds only inside a patched `llama.cpp` tree (section 3). |
+| `llama_e2e/` | `photon2-llama-e2e`: end-to-end check on a tiny GGUF model, run in CI (section 3). `photon2-llama-needle`: needle question answering on a chat model (section 4). Both build only inside a patched `llama.cpp` tree. |
 
 ## Architecture Overview
 
@@ -39,18 +39,20 @@ llama_kv_cache::set_input_attn_mask (every decode)
 
 The patch is a real `git diff` against the upstream commit recorded in [`patches/LLAMA_CPP_COMMIT`](patches/LLAMA_CPP_COMMIT). At that commit it applies and reverses cleanly and the `llama` target compiles with `-DLLAMA_PHOTON2=ON`. Without the option the build is unchanged: every change is behind `LLAMA_USE_PHOTON2`. With the option, the state file format is the one of a stock build.
 
-What works, checked by `photon2-llama-e2e` on one small model (section 3):
+What works, checked by `photon2-llama-e2e` on a tiny model (section 3) and measured by `photon2-llama-needle` on a chat model (section 4):
 
 - **Commit.** `photon2_commit_prefix()` captures the K/V of a decoded prompt from the KV cache and stores its complete leaf blocks.
 - **Restore.** `photon2_restore_prefix()` writes a cached prefix back, registers its cells with their positions, and the next decode attends to them. Only the trailing tokens are decoded.
 - **`log(m)` bias.** A pooled cell carries its bias in the cell itself, so it reaches attention with and without flash attention and with the `kv_rows` mask, and it is gone as soon as the cell is removed or reused.
+- **Answers from a restored prefix.** On `Qwen2.5-0.5B-Instruct` with a 5,088-token document, a prefix restored in 294 cells answers 8 of 8 needle questions like the exact prefix does, as long as the block that holds the fact is picked.
 
 Not done yet:
 
 - **Nothing in `llama.cpp` calls it.** There is no CLI or server flag and no public C API; a frontend has to call the `llama_context` members itself, as the driver does.
-- **Only one model was run:** `stories15M-q4_0.gguf` (6 layers, 15M parameters), on the CPU backend (Apple M1, and Linux aarch64 with GCC 13) and on Metal (Apple M1). No CUDA or Vulkan, no chat model, no long context. The numbers in section 3 show that the mechanism works; they say nothing about answer quality on a real model.
-- **There are no TTFT, RAM or SSD benchmarks for `llama.cpp`.**
-- **Evidence selection sees token ids only.** `photon2_commit_prefix()` passes no block texts to the Byte-Engram index.
+- **A fact in a block that was not picked is lost.** Pooled cells do not carry it (section 4), and blocks are picked by shared terms, so a question in other words can miss its block.
+- **The evidence index is per namespace and block number, not per prefix.** Two different documents committed under one namespace share it, so use one namespace per document.
+- **Few models and backends were run:** `stories15M-q4_0.gguf` for the checks (CPU on Apple M1 and Linux, Metal), `Qwen2.5-0.5B-Instruct` and `SmolLM2-135M-Instruct` for question answering (Metal and CPU on Apple M1), one 5K-token document with 8 questions. No CUDA or Vulkan, no larger model, no longer context.
+- **There are no TTFT, RAM or SSD benchmarks for `llama.cpp`,** only the single-run timings in section 4.
 - **A sequence with pooled cells cannot be saved.** `llama_state_*` fails for it (returns 0) instead of writing a state that would lose the bias.
 - **Backends that keep the KV cache outside host memory are not optimised.** Their K/V tensors are copied whole: read once per commit, read and written once per restore. This path is checked on Metal only.
 
@@ -134,7 +136,7 @@ const int32_t st = ctx->photon2_commit_prefix(seq_id, ns_hash, prompt_tokens, n_
 // st == P2_OK: prompt_tokens[0, n_committed) is in the photon2 cache
 ```
 
-It waits for pending computations (`synchronize()`), reads the sequence's cells from `llama_kv_cells`, and captures a leaf block only if its cells are contiguous, sit at the block's positions, hold exactly `prompt_tokens[pos]`, carry no bias and have no pending position shift. Blocks that are already in the photon2 cache need no capture, so a prefix that was restored with pooled cells can be committed again and stays as long as it was. The committed prefix is made of whole leaf blocks, and nothing is committed for a prompt shorter than `min_prefix_tokens`. `trailing_window` applies at restore: a match never covers the last `trailing_window` tokens of the prompt.
+It waits for pending computations (`synchronize()`), detokenizes each leaf block so that blocks can later be picked by the text of a question as well as by its token ids, reads the sequence's cells from `llama_kv_cells`, and captures a leaf block only if its cells are contiguous, sit at the block's positions, hold exactly `prompt_tokens[pos]`, carry no bias and have no pending position shift. Blocks that are already in the photon2 cache need no capture, so a prefix that was restored with pooled cells can be committed again and stays as long as it was. The committed prefix is made of whole leaf blocks, and nothing is committed for a prompt shorter than `min_prefix_tokens`. `trailing_window` applies at restore: a match never covers the last `trailing_window` tokens of the prompt.
 
 `ggml_tensor_to_view()` copies GGML's `type`, `ne[0..3]` and byte strides `nb[0..3]`. That is the right view for the row-major `[n_embd_gqa, kv_size, n_stream]` layout. The transposed V cache (`v_trans == true`, flash attention off) is allocated with the same `ne` but addressed as `[kv_size, n_embd_v_gqa, n_stream]`, so the patch swaps `ne[0]` and `ne[1]` and sets `nb[1] = nb[0] * ne[0]` for it.
 
@@ -218,7 +220,74 @@ The all-raw restore in other configurations, same prompt:
 
 All checks of the driver pass in each of these. The default configuration and the flash-off, unified and `k4v4_kvlinc` rows also pass on Linux aarch64 (GCC 13, CPU). On Metal the pooled restore gives mean KL 0.505 with the bias and 0.672 without. Decoding the whole prompt as one batch instead of two differs from the reference by a mean KL of 0.000017 on the M1 CPU backend with flash attention and by 0 elsewhere, which is the noise floor of the comparison.
 
-## 4. Standalone Build & Verified Test Outputs
+## 4. Needle Question Answering on a Chat Model
+
+`photon2-llama-needle` decodes a document with a first question once, commits it, and then answers further questions about the same document from a restored prefix. Each answer is compared with the one after the exact prefix: KL divergence over the answer tokens (the reference answer is fed, so every token has the same history), whether the block that holds the fact was picked, and whether the generated answer contains the expected text.
+
+```bash
+cmake --build build --target photon2-llama-needle --parallel 4
+./build/bin/photon2-llama-needle -m qwen2.5-0.5b-instruct-q4_k_m.gguf \
+    --doc-file cpp/llama_e2e/data/needle_doc.txt --qa-file cpp/llama_e2e/data/needle_qa.tsv
+```
+
+The document ([`llama_e2e/data/needle_doc.txt`](llama_e2e/data/needle_doc.txt), written by `make_needle_doc.py`) is an invented handbook of 46 sections with 8 facts to ask for and 17 facts of the same kind that no question asks for (other door codes, other radio channels). `needle_qa.tsv` asks in the words of the document, `needle_qa_paraphrase.tsv` asks for the same facts in other words.
+
+Measured with `Qwen2.5-0.5B-Instruct` (`q4_k_m`, 24 layers) on Metal (Apple M1), F16 KV cache, codec `k8v4_fwht_v`, leaf blocks of 32 tokens, 512-token superblocks. The prompt has about 5,140 tokens, of which 5,088 are restored. 8 questions per row; "correct" counts answers that contain the expected text.
+
+**Questions in the words of the document** (the exact prefix answers 8 of 8; the block with the fact is picked for 8 of 8 at every `top_k` above 0):
+
+| Prefix | Cells | Mean KL | Correct |
+| :--- | ---: | ---: | ---: |
+| none (the question alone) | 0 | 1.646 | 0/8 |
+| restored, every block raw | 5,088 | 0.0007 | 8/8 |
+| restored, `top_k 4` (default): picked blocks raw + pooled cells | 294 | 0.018 | 8/8 |
+| same cells, `log(m)` bias removed | 294 | 0.044 | 7/8 |
+| same cells, pooled ones hidden | 284 | 0.045 | 7/8 |
+| restored, `top_k 1` | 138 | 0.041 | 8/8 |
+| restored, `top_k 2` | 186 | 0.033 | 8/8 |
+| restored, `top_k 8` | 498 | 0.014 | 8/8 |
+| restored, `top_k 0`: only block 0 raw, everything else pooled | 42 | 1.585 | 0/8 |
+
+**The same facts asked in other words** (the exact prefix itself answers only 4 of 8):
+
+| Prefix | Cells | Fact block picked | Mean KL | Correct |
+| :--- | ---: | ---: | ---: | ---: |
+| restored, every block raw | 5,088 | all | 0.0017 | 5/8 |
+| restored, `top_k 4` | 290 | 5/8 | 0.688 | 4/8 |
+| restored, `top_k 8` | 526 | 6/8 | 0.440 | 5/8 |
+| restored, `top_k 16` | 946 | 6/8 | 0.392 | 4/8 |
+| restored, `top_k 32` | 1,706 | 7/8 | 0.373 | 5/8 |
+
+What these runs show:
+
+- **When the block with the fact is picked, the answer survives.** With the document's own words, 138 to 498 cells in place of 5,088 give the same answers as the exact prefix.
+- **When it is not picked, the fact is gone.** The pooled cells do not carry it: with everything pooled (`top_k 0`) the result is the same as with no prefix. At `top_k 4` the three paraphrased questions whose block was missed are all answered wrongly, including one that the exact prefix gets right.
+- **Selection is by shared terms**, so it misses paraphrases: 5 of 8 blocks at `top_k 4`, 7 of 8 at `top_k 32`. This is the weakest part of the path.
+- **The pooled cells add little.** Without the bias they have no effect (the same numbers as hiding them). With it, the KL at `top_k 4` goes from 0.045 to 0.018 and one more answer is right; at `top_k 1` and for the paraphrases there is hardly any difference, and on `SmolLM2-135M` (below) the answers are worse with them. 8 questions are too few to call either an effect.
+
+Other runs, document-worded questions at `top_k 4`:
+
+| Run | Restored: mean KL | Correct | Every block raw: mean KL |
+| :--- | ---: | ---: | ---: |
+| CPU backend (Apple M1) | 0.020 | 8/8 | 0.0024 |
+| codec `k4v4_kvlinc` | 0.021 | 8/8 | 0.0020 |
+| Tier 2 files on SSD: 25.1 MB for 5,120 tokens | 0.018 | 8/8 | 0.0007 |
+| 128-token superblocks (40 pooled cells, 324 cells in all) | 0.017 | 8/8 | 0.0007 |
+| `SmolLM2-135M-Instruct` (`Q4_K_M`), Metal | 0.866 | 3/8 | 0.0006 |
+
+`SmolLM2-135M` is too weak for this test: it answers 4 of 8 with the exact prefix, and with a partial prefix it drifts (5 of 8 with the pooled cells hidden, 3 of 8 with them).
+
+Time to the first answer token, one run each and not a benchmark:
+
+| | Metal | CPU |
+| :--- | ---: | ---: |
+| whole prompt decoded (5,140 tokens) | 3.3 s | 20.2 s |
+| photon2 restore + rest of the prompt (294 cells) | 132 ms | 292 ms |
+| exact prefix kept in the KV cache (5,088 cells), rest of the prompt | 52 ms | 601 ms |
+
+A restore is far faster than decoding the prompt again. Against a prefix that is still in the KV cache it was slower on Metal and faster on CPU, where attending to 294 cells instead of 5,088 pays for the restore. What it saves in both cases is memory: 294 cells in the KV cache where the exact prefix needs 5,088.
+
+## 5. Standalone Build & Verified Test Outputs
 
 ### Via CMake + CTest
 
