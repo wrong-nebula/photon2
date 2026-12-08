@@ -2193,6 +2193,7 @@ def load_hf_photon_engine(
     ssd_cache_dir: str | None = None,
     encrypt_ssd: bool = True,
     rope_layout: RoPELayout = RoPELayout.POST_ROPE,
+    kv_codec: str = "k8v4_fwht_v",
     min_prefix_tokens: int = 4096,
     trailing_window: int = 2050,
     torch_dtype: torch.dtype | None = None,
@@ -2226,6 +2227,7 @@ def load_hf_photon_engine(
         encrypt_ssd=encrypt_ssd,
         rope_layout=rope_layout,
         k8v4_group_size=min(32, head_dim),
+        kv_codec=kv_codec,
     )
     tok_adapter = HFTokenizerAdapter(hf_tok)
     engine = Photon2TorchEngine(

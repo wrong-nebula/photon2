@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -40,19 +41,243 @@ except Exception:  # pragma: no cover
     _HAS_CRYPTO = False
 
 _MAGIC = b"P2K8V4\x01\x00"
+_MAGIC_V2 = b"P2K8V4\x02\x00"
+
+FWHT_DEFAULT_SEED: int = 0x5032465748540001
+VALID_KV_CODECS: tuple[str, ...] = (
+    "k8v4",
+    "k8v4_fwht_v",
+    "k4v4_fwht_lut",
+    "k4v4_kvlinc",
+)
+_CODEC_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(VALID_KV_CODECS)}
+_ID_TO_CODEC: dict[int, str] = {idx: name for idx, name in enumerate(VALID_KV_CODECS)}
+
+# Exact analytical 16-level N(0, 1) Lloyd-Max quantizer (SNR = 20.222 dB, MSE = 0.009501).
+_LUT4_CENTROIDS = np.array(
+    [
+        -2.7325896,
+        -2.0690172,
+        -1.6180464,
+        -1.2562312,
+        -0.9423405,
+        -0.6567591,
+        -0.3880483,
+        -0.1283950,
+        0.1283950,
+        0.3880483,
+        0.6567591,
+        0.9423405,
+        1.2562312,
+        1.6180464,
+        2.0690172,
+        2.7325896,
+    ],
+    dtype=np.float32,
+)
+_LUT4_THRESHOLDS = np.array(
+    [
+        -2.4008034,
+        -1.8435318,
+        -1.4371388,
+        -1.0992858,
+        -0.7995498,
+        -0.5224037,
+        -0.2582217,
+        0.0000000,
+        0.2582217,
+        0.5224037,
+        0.7995498,
+        1.0992858,
+        1.4371388,
+        1.8435318,
+        2.4008034,
+    ],
+    dtype=np.float32,
+)
+
+
+def _splitmix64_py(z: int) -> int:
+    mask = 0xFFFFFFFFFFFFFFFF
+    z = (z + 0x9E3779B97F4A7C15) & mask
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+    return (z ^ (z >> 31)) & mask
+
+
+@lru_cache(maxsize=64)
+def _fwht_signs(dim: int, seed: int = FWHT_DEFAULT_SEED) -> np.ndarray:
+    """Cached deterministic +-1 Rademacher sign vector matching C11 `p2_fill_fwht_signs`."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    signs = np.empty(dim, dtype=np.float32)
+    for j in range(dim):
+        r = _splitmix64_py((seed + j) & mask)
+        signs[j] = 1.0 if (r & 1) == 0 else -1.0
+    signs.setflags(write=False)
+    return signs
+
+
+def _fwht_butterfly_numpy(arr: np.ndarray, block_size: int) -> np.ndarray:
+    """Orthogonal normalized Sylvester Walsh-Hadamard transform along the last dim."""
+    orig_shape = arr.shape
+    dim = orig_shape[-1]
+    n_blocks = dim // block_size
+    u = arr.reshape(-1, n_blocks, block_size).astype(np.float32, copy=True)
+    h = 1
+    while h < block_size:
+        u = u.reshape(-1, n_blocks, block_size // (2 * h), 2, h)
+        a = u[..., 0, :]
+        c = u[..., 1, :]
+        u = np.concatenate([a + c, a - c], axis=-1).reshape(-1, n_blocks, block_size)
+        h *= 2
+    u *= np.float32(1.0 / math.sqrt(block_size))
+    return u.reshape(orig_shape)
+
+
+def fwht_signed_forward(
+    x: np.ndarray,
+    *,
+    seed: int = FWHT_DEFAULT_SEED,
+    use_native: bool = True,
+) -> np.ndarray:
+    """Orthogonal Signed Walsh-Hadamard pre-rotation `y = H_B (s * x)` along the last axis.
+
+    For power-of-2 `D` (32, 64, 128, 256), `B = D`. For non-power-of-2 even `D` (e.g. 96),
+    applies block-diagonal orthogonal FWHT on the largest power-of-2 divisor `B = D & -D`.
+    """
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 0:
+        raise ValueError("fwht_signed_forward requires at least 1D input")
+    dim = int(arr.shape[-1])
+    if dim == 0:
+        return arr.copy()
+    if use_native:
+        from . import native as _native
+
+        if _native.native_codec_v2_available():
+            return _native.native_fwht_signed(arr, seed=seed, inverse=False)
+    block_size = dim & -dim
+    if block_size < 2:
+        return arr.copy()
+    signs = _fwht_signs(dim, int(seed))
+    return _fwht_butterfly_numpy(arr * signs, block_size)
+
+
+def fwht_signed_inverse(
+    y: np.ndarray,
+    *,
+    seed: int = FWHT_DEFAULT_SEED,
+    use_native: bool = True,
+) -> np.ndarray:
+    """Exact inverse of `fwht_signed_forward`: `x = s * (H_B y)`."""
+    arr = np.asarray(y, dtype=np.float32)
+    if arr.ndim == 0:
+        raise ValueError("fwht_signed_inverse requires at least 1D input")
+    dim = int(arr.shape[-1])
+    if dim == 0:
+        return arr.copy()
+    if use_native:
+        from . import native as _native
+
+        if _native.native_codec_v2_available():
+            return _native.native_fwht_signed(arr, seed=seed, inverse=True)
+    block_size = dim & -dim
+    if block_size < 2:
+        return arr.copy()
+    signs = _fwht_signs(dim, int(seed))
+    return _fwht_butterfly_numpy(arr, block_size) * signs
+
+
+def _quantize_fwht_lut4_numpy(
+    x: np.ndarray, *, seed: int = FWHT_DEFAULT_SEED
+) -> tuple[np.ndarray, np.ndarray]:
+    """Signed-FWHT + 4-bit N(0,1) Lloyd-Max LUT quantization in pure NumPy."""
+    d = x.shape[-1]
+    prefix = x.shape[:-1]
+    rot = fwht_signed_forward(x, seed=seed, use_native=False)
+    rms = np.sqrt(np.mean(rot.astype(np.float64) ** 2, axis=-1, keepdims=True)).astype(np.float32)
+    zero_mask = rms < 1e-7
+    rms_clamped = np.where(zero_mask, 0.0, np.clip(rms, 0.0, 65504.0))
+    rms_f16 = rms_clamped.astype(np.float16)
+    rms_q = rms_f16.astype(np.float32)
+    inv_rms = np.where(rms_q > 0.0, 1.0 / np.where(rms_q > 0.0, rms_q, 1.0), 0.0)
+
+    y_norm = rot * inv_rms
+    idx = np.searchsorted(_LUT4_THRESHOLDS, y_norm, side="right").astype(np.uint8)
+    idx = np.where(zero_mask, np.uint8(0), idx)
+    flat = idx.reshape(*prefix, d // 2, 2)
+    packed = (flat[..., 0] & 0x0F) | ((flat[..., 1] & 0x0F) << 4)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(rms_f16[..., None])
+
+
+def _dequantize_fwht_lut4_numpy(
+    packed: np.ndarray,
+    rms_scale: np.ndarray,
+    orig_shape: tuple[int, ...],
+    *,
+    seed: int = FWHT_DEFAULT_SEED,
+) -> np.ndarray:
+    """Dequantize 4-bit N(0,1) Lloyd-Max LUT + inverse Signed-FWHT in pure NumPy."""
+    lo = (packed & 0x0F).astype(np.intp)
+    hi = ((packed >> 4) & 0x0F).astype(np.intp)
+    unpacked = np.stack([_LUT4_CENTROIDS[lo], _LUT4_CENTROIDS[hi]], axis=-1).reshape(orig_shape)
+    rms = rms_scale.astype(np.float32).reshape(*orig_shape[:-1], 1)
+    y_hat = unpacked * rms
+    # Preserve exact zeros when rms == 0
+    return np.where(rms == 0.0, 0.0, fwht_signed_inverse(y_hat, seed=seed, use_native=False))
+
+
+def _quantize_k4_per_channel_numpy(k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """KVLinC-style per-channel asymmetric 4-bit Key quantization along sequence axis (no Hadamard)."""
+    if k.ndim < 2:
+        raise ValueError(f"k4v4_kvlinc requires at least 2D (..., T, D) tensors, got {k.shape}")
+    d = k.shape[-1]
+    prefix = k.shape[:-1]
+    batch = k.shape[:-2]
+
+    k_min_raw = np.min(k, axis=-2, keepdims=True)
+    k_max_raw = np.max(k, axis=-2, keepdims=True)
+    min_f16 = np.clip(k_min_raw, -65504.0, 65504.0).astype(np.float16)
+    min_f32 = min_f16.astype(np.float32)
+
+    span = np.maximum(k_max_raw - min_f32, 0.0)
+    tiny_span = span < 1e-7
+    sc_f32 = np.where(tiny_span, 0.0, np.clip(span / 15.0, 1e-6, 65504.0))
+    sc_f16 = sc_f32.astype(np.float16)
+    sc_q = sc_f16.astype(np.float32)
+    inv_sc = np.where(sc_q > 0.0, 1.0 / np.where(sc_q > 0.0, sc_q, 1.0), 0.0)
+
+    q_u4 = np.clip(np.rint((k - min_f32) * inv_sc), 0, 15).astype(np.uint8)
+    flat = q_u4.reshape(*prefix, d // 2, 2)
+    packed = (flat[..., 0] & 0x0F) | ((flat[..., 1] & 0x0F) << 4)
+    params = np.concatenate([sc_f16, min_f16], axis=-2).reshape(*batch, 2, d)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(params)
+
+
+def _dequantize_k4_per_channel_numpy(
+    packed: np.ndarray, params: np.ndarray, orig_shape: tuple[int, ...]
+) -> np.ndarray:
+    """Dequantize KVLinC-style per-channel asymmetric 4-bit Keys in pure NumPy."""
+    lo = (packed & 0x0F).astype(np.float32)
+    hi = ((packed >> 4) & 0x0F).astype(np.float32)
+    unpacked = np.stack([lo, hi], axis=-1).reshape(orig_shape)
+    sc = params[..., 0:1, :].astype(np.float32)
+    mn = params[..., 1:2, :].astype(np.float32)
+    return mn + unpacked * sc
 
 
 @dataclass(frozen=True)
 class K8V4Block:
-    """Compact asymmetric quantized KV block (INT8 Keys + Packed INT4 Values)."""
+    """Compact quantized Tier 2 KV block (`k8v4`, `k8v4_fwht_v`, `k4v4_fwht_lut`, `k4v4_kvlinc`)."""
 
-    k_q: np.ndarray            # int8, shape (..., T, D)
-    k_scale: np.ndarray        # float16, shape (..., T, n_groups, 1)
-    v_q: np.ndarray            # uint8 packed int4, shape (..., T, D // 2)
-    v_scale: np.ndarray        # float16, shape (..., T, n_groups, 1)
+    k_q: np.ndarray            # int8 (..., T, D) for k8v4*; uint8 (..., T, D // 2) for k4v4*
+    k_scale: np.ndarray        # float16: (..., T, n_groups, 1) | (..., T, 1, 1) | (..., 2, D)
+    v_q: np.ndarray            # uint8 packed int4/LUT, shape (..., T, D // 2)
+    v_scale: np.ndarray        # float16: (..., T, n_groups, 1) | (..., T, 1, 1)
     group_size: int
     orig_shape: tuple[int, ...]
     rope_layout: RoPELayout = RoPELayout.POST_ROPE
+    codec: str = "k8v4"
 
     @property
     def nbytes(self) -> int:
@@ -72,15 +297,23 @@ class K8V4Block:
         return self.bf16_equiv_bytes / float(max(1, self.nbytes))
 
     def to_bytes(self) -> bytes:
-        """Serialize to compact deterministic binary format."""
+        """Serialize to compact deterministic binary format (v1 for `k8v4`, v2 for extended codecs)."""
+        if self.codec not in _CODEC_TO_ID:
+            raise ValueError(f"Unsupported KV codec: {self.codec!r}")
         ndim = len(self.orig_shape)
         rope_id = {
             RoPELayout.POST_ROPE: 0,
             RoPELayout.PRE_ROPE: 1,
             RoPELayout.NOPE: 2,
         }[self.rope_layout]
-        header = bytearray(_MAGIC)
-        header.extend(struct.pack("<HBB", self.group_size, rope_id, ndim))
+        if self.codec == "k8v4":
+            header = bytearray(_MAGIC)
+            header.extend(struct.pack("<HBB", self.group_size, rope_id, ndim))
+        else:
+            header = bytearray(_MAGIC_V2)
+            header.extend(
+                struct.pack("<HBBB", self.group_size, rope_id, _CODEC_TO_ID[self.codec], ndim)
+            )
         for dim in self.orig_shape:
             header.extend(struct.pack("<I", int(dim)))
         parts = [
@@ -97,12 +330,26 @@ class K8V4Block:
 
     @classmethod
     def from_bytes(cls, data: bytes) -> K8V4Block:
-        """Deserialize from compact binary format with structural integrity checks."""
-        if len(data) < len(_MAGIC) + 4 or data[: len(_MAGIC)] != _MAGIC:
+        """Deserialize from compact v1 or v2 binary format with structural integrity checks."""
+        if len(data) < len(_MAGIC) + 4:
             raise ValueError("Invalid K8V4Block magic header")
+        magic = data[: len(_MAGIC)]
         pos = len(_MAGIC)
-        group_size, rope_id, ndim = struct.unpack_from("<HBB", data, pos)
-        pos += 4
+        if magic == _MAGIC:
+            group_size, rope_id, ndim = struct.unpack_from("<HBB", data, pos)
+            pos += 4
+            codec = "k8v4"
+        elif magic == _MAGIC_V2:
+            if len(data) < len(_MAGIC_V2) + 5:
+                raise ValueError("Invalid K8V4Block v2 header length")
+            group_size, rope_id, codec_id, ndim = struct.unpack_from("<HBBB", data, pos)
+            pos += 5
+            if codec_id not in _ID_TO_CODEC:
+                raise ValueError(f"Unknown K8V4Block codec id: {codec_id}")
+            codec = _ID_TO_CODEC[codec_id]
+        else:
+            raise ValueError("Invalid K8V4Block magic header")
+
         orig_shape = struct.unpack_from(f"<{ndim}I", data, pos)
         pos += 4 * ndim
         lengths = struct.unpack_from("<4I", data, pos)
@@ -115,24 +362,88 @@ class K8V4Block:
             raise ValueError("Corrupted K8V4Block payload length")
 
         d = orig_shape[-1]
-        n_groups = d // group_size
         prefix_shape = orig_shape[:-1]
-        k_q = np.frombuffer(blobs[0], dtype=np.int8).reshape(orig_shape).copy()
-        k_scale = (
-            np.frombuffer(blobs[1], dtype=np.float16)
-            .reshape((*prefix_shape, n_groups, 1))
-            .copy()
-        )
-        v_q = (
-            np.frombuffer(blobs[2], dtype=np.uint8)
-            .reshape((*prefix_shape, d // 2))
-            .copy()
-        )
-        v_scale = (
-            np.frombuffer(blobs[3], dtype=np.float16)
-            .reshape((*prefix_shape, n_groups, 1))
-            .copy()
-        )
+        batch_shape = orig_shape[:-2]
+
+        if codec == "k8v4":
+            n_groups = d // group_size
+            k_q = np.frombuffer(blobs[0], dtype=np.int8).reshape(orig_shape).copy()
+            k_scale = (
+                np.frombuffer(blobs[1], dtype=np.float16)
+                .reshape((*prefix_shape, n_groups, 1))
+                .copy()
+            )
+            v_q = (
+                np.frombuffer(blobs[2], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            v_scale = (
+                np.frombuffer(blobs[3], dtype=np.float16)
+                .reshape((*prefix_shape, n_groups, 1))
+                .copy()
+            )
+        elif codec == "k8v4_fwht_v":
+            n_groups = d // group_size
+            k_q = np.frombuffer(blobs[0], dtype=np.int8).reshape(orig_shape).copy()
+            k_scale = (
+                np.frombuffer(blobs[1], dtype=np.float16)
+                .reshape((*prefix_shape, n_groups, 1))
+                .copy()
+            )
+            v_q = (
+                np.frombuffer(blobs[2], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            v_scale = (
+                np.frombuffer(blobs[3], dtype=np.float16)
+                .reshape((*prefix_shape, 1, 1))
+                .copy()
+            )
+        elif codec == "k4v4_fwht_lut":
+            k_q = (
+                np.frombuffer(blobs[0], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            k_scale = (
+                np.frombuffer(blobs[1], dtype=np.float16)
+                .reshape((*prefix_shape, 1, 1))
+                .copy()
+            )
+            v_q = (
+                np.frombuffer(blobs[2], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            v_scale = (
+                np.frombuffer(blobs[3], dtype=np.float16)
+                .reshape((*prefix_shape, 1, 1))
+                .copy()
+            )
+        else:  # codec == "k4v4_kvlinc"
+            k_q = (
+                np.frombuffer(blobs[0], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            k_scale = (
+                np.frombuffer(blobs[1], dtype=np.float16)
+                .reshape((*batch_shape, 2, d))
+                .copy()
+            )
+            v_q = (
+                np.frombuffer(blobs[2], dtype=np.uint8)
+                .reshape((*prefix_shape, d // 2))
+                .copy()
+            )
+            v_scale = (
+                np.frombuffer(blobs[3], dtype=np.float16)
+                .reshape((*prefix_shape, 1, 1))
+                .copy()
+            )
+
         rope_layout = {
             0: RoPELayout.POST_ROPE,
             1: RoPELayout.PRE_ROPE,
@@ -146,6 +457,7 @@ class K8V4Block:
             group_size=group_size,
             orig_shape=orig_shape,
             rope_layout=rope_layout,
+            codec=codec,
         )
 
 
@@ -196,9 +508,18 @@ def quantize_k8v4(
     *,
     group_size: int = 32,
     rope_layout: RoPELayout = RoPELayout.POST_ROPE,
+    codec: str = "k8v4",
     use_native: bool = True,
 ) -> K8V4Block:
-    """Quantize `(..., T, D)` KV arrays into asymmetric INT8-Key / Packed-INT4-Value."""
+    """Quantize `(..., T, D)` KV arrays using one of the supported Tier 2 codecs:
+
+    - `"k8v4"`          : Per-group symmetric INT8 K + per-group packed INT4 V (2.46x vs BF16).
+    - `"k8v4_fwht_v"`   : Per-group symmetric INT8 K + Signed-FWHT 4-bit Lloyd-Max LUT V (2.53x).
+    - `"k4v4_fwht_lut"` : Signed-FWHT 4-bit Lloyd-Max LUT K & V (TurboQuant-style, 3.88x).
+    - `"k4v4_kvlinc"`   : Per-channel asymmetric 4-bit K (no Hadamard) + FWHT-LUT V (~3.7x-3.8x).
+    """
+    if codec not in _CODEC_TO_ID:
+        raise ValueError(f"Unsupported kv codec {codec!r}; expected one of {VALID_KV_CODECS}")
     k_f = np.asarray(k, dtype=np.float32)
     v_f = np.asarray(v, dtype=np.float32)
     if k_f.shape != v_f.shape:
@@ -206,9 +527,14 @@ def quantize_k8v4(
     if use_native and k_f.ndim == 3:
         from . import native as _native
 
-        if _native.native_available():
+        can_native = (
+            _native.native_available()
+            if codec == "k8v4"
+            else _native.native_codec_v2_available()
+        )
+        if can_native:
             return _native.native_quantize_k8v4(
-                k_f, v_f, group_size=group_size, rope_layout=rope_layout
+                k_f, v_f, group_size=group_size, rope_layout=rope_layout, codec=codec
             )
     d = k_f.shape[-1]
     if d % 2 != 0:
@@ -218,22 +544,32 @@ def quantize_k8v4(
     n_groups = d // g
     prefix = k_f.shape[:-1]
 
-    # Symmetric INT8 keys
-    kg = k_f.reshape(*prefix, n_groups, g)
-    k_amax = np.max(np.abs(kg), axis=-1, keepdims=True)
-    k_scale = np.maximum(k_amax / 127.0, 1e-6).astype(np.float16)
-    k_q = np.clip(np.rint(kg / k_scale.astype(np.float32)), -127, 127).astype(np.int8)
-    k_q = k_q.reshape(k_f.shape)
+    if codec in ("k8v4", "k8v4_fwht_v"):
+        # Symmetric INT8 keys
+        kg = k_f.reshape(*prefix, n_groups, g)
+        k_amax = np.max(np.abs(kg), axis=-1, keepdims=True)
+        k_scale = np.clip(k_amax / 127.0, 1e-6, 65504.0).astype(np.float16)
+        k_q = np.clip(np.rint(kg / k_scale.astype(np.float32)), -127, 127).astype(np.int8)
+        k_q = k_q.reshape(k_f.shape)
 
-    # Symmetric INT4 values in [-7, +7] -> offset +8 into [1, 15], packed 2 per byte
-    vg = v_f.reshape(*prefix, n_groups, g)
-    v_amax = np.max(np.abs(vg), axis=-1, keepdims=True)
-    v_scale = np.maximum(v_amax / 7.0, 1e-6).astype(np.float16)
-    v_u4 = (
-        np.clip(np.rint(vg / v_scale.astype(np.float32)), -7, 7).astype(np.int16) + 8
-    ).astype(np.uint8)
-    v_flat = v_u4.reshape(*prefix, d // 2, 2)
-    v_packed = (v_flat[..., 0] & 0x0F) | ((v_flat[..., 1] & 0x0F) << 4)
+        if codec == "k8v4":
+            # Symmetric INT4 values in [-7, +7] -> offset +8 into [1, 15], packed 2 per byte
+            vg = v_f.reshape(*prefix, n_groups, g)
+            v_amax = np.max(np.abs(vg), axis=-1, keepdims=True)
+            v_scale = np.clip(v_amax / 7.0, 1e-6, 65504.0).astype(np.float16)
+            v_u4 = (
+                np.clip(np.rint(vg / v_scale.astype(np.float32)), -7, 7).astype(np.int16) + 8
+            ).astype(np.uint8)
+            v_flat = v_u4.reshape(*prefix, d // 2, 2)
+            v_packed = (v_flat[..., 0] & 0x0F) | ((v_flat[..., 1] & 0x0F) << 4)
+        else:
+            v_packed, v_scale = _quantize_fwht_lut4_numpy(v_f)
+    elif codec == "k4v4_fwht_lut":
+        k_q, k_scale = _quantize_fwht_lut4_numpy(k_f)
+        v_packed, v_scale = _quantize_fwht_lut4_numpy(v_f)
+    else:  # codec == "k4v4_kvlinc"
+        k_q, k_scale = _quantize_k4_per_channel_numpy(k_f)
+        v_packed, v_scale = _quantize_fwht_lut4_numpy(v_f)
 
     return K8V4Block(
         k_q=np.ascontiguousarray(k_q),
@@ -243,6 +579,7 @@ def quantize_k8v4(
         group_size=g,
         orig_shape=tuple(int(x) for x in k_f.shape),
         rope_layout=rope_layout,
+        codec=codec,
     )
 
 
@@ -257,12 +594,21 @@ def dequantize_k8v4(
 
     If the block was stored `PRE_ROPE` and `target_position_offset` is provided,
     rotates the restored Keys to `[offset, ..., offset + T - 1]` on the fly—enabling
-    position-independent document cache reuse.
+    position-independent document cache reuse across all codecs (for FWHT codecs,
+    inverse FWHT is applied BEFORE RoPE restoration).
     """
+    codec = block.codec
+    if codec not in _CODEC_TO_ID:
+        raise ValueError(f"Unsupported kv codec {codec!r}")
     if use_native and len(block.orig_shape) == 3:
         from . import native as _native
 
-        if _native.native_available():
+        can_native = (
+            _native.native_available()
+            if codec == "k8v4"
+            else _native.native_codec_v2_available()
+        )
+        if can_native:
             return _native.native_dequantize_k8v4(
                 block,
                 target_position_offset=target_position_offset,
@@ -270,16 +616,25 @@ def dequantize_k8v4(
             )
     prefix = block.orig_shape[:-1]
     d = block.orig_shape[-1]
-    n_groups = d // block.group_size
 
-    kg = block.k_q.astype(np.float32).reshape(*prefix, n_groups, block.group_size)
-    k = (kg * block.k_scale.astype(np.float32)).reshape(block.orig_shape)
-
-    lo = (block.v_q & 0x0F).astype(np.int16) - 8
-    hi = ((block.v_q >> 4) & 0x0F).astype(np.int16) - 8
-    unpacked = np.stack([lo, hi], axis=-1).reshape(block.orig_shape)
-    vg = unpacked.astype(np.float32).reshape(*prefix, n_groups, block.group_size)
-    v = (vg * block.v_scale.astype(np.float32)).reshape(block.orig_shape)
+    if codec in ("k8v4", "k8v4_fwht_v"):
+        n_groups = d // block.group_size
+        kg = block.k_q.astype(np.float32).reshape(*prefix, n_groups, block.group_size)
+        k = (kg * block.k_scale.astype(np.float32)).reshape(block.orig_shape)
+        if codec == "k8v4":
+            lo = (block.v_q & 0x0F).astype(np.int16) - 8
+            hi = ((block.v_q >> 4) & 0x0F).astype(np.int16) - 8
+            unpacked = np.stack([lo, hi], axis=-1).reshape(block.orig_shape)
+            vg = unpacked.astype(np.float32).reshape(*prefix, n_groups, block.group_size)
+            v = (vg * block.v_scale.astype(np.float32)).reshape(block.orig_shape)
+        else:
+            v = _dequantize_fwht_lut4_numpy(block.v_q, block.v_scale, block.orig_shape)
+    elif codec == "k4v4_fwht_lut":
+        k = _dequantize_fwht_lut4_numpy(block.k_q, block.k_scale, block.orig_shape)
+        v = _dequantize_fwht_lut4_numpy(block.v_q, block.v_scale, block.orig_shape)
+    else:  # codec == "k4v4_kvlinc"
+        k = _dequantize_k4_per_channel_numpy(block.k_q, block.k_scale, block.orig_shape)
+        v = _dequantize_fwht_lut4_numpy(block.v_q, block.v_scale, block.orig_shape)
 
     if block.rope_layout == RoPELayout.PRE_ROPE and target_position_offset is not None:
         seq_len = block.orig_shape[-2]

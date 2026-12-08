@@ -26,7 +26,14 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from .byte_engram import ByteEngramIndex, RetrievalHit
-from .k8v4 import K8V4Block, NVMeK8V4Store, apply_rope, dequantize_k8v4, quantize_k8v4
+from .k8v4 import (
+    K8V4Block,
+    NVMeK8V4Store,
+    VALID_KV_CODECS,
+    apply_rope,
+    dequantize_k8v4,
+    quantize_k8v4,
+)
 from .semigroup import (
     CausalWelfordDC,
     DCSnapshot,
@@ -172,12 +179,17 @@ class ImplicitRadixCache:
         zdr: bool = False,
         rope_layout: RoPELayout = RoPELayout.POST_ROPE,
         k8v4_group_size: int = 32,
+        kv_codec: str = "k8v4_fwht_v",
         pin_sink_blocks: int = 1,
         expand_right_neighbor: bool = True,
         leaf_centroids: int = 1,
         superblock_centroids: int = 1,
         query_probe: np.ndarray | None = None,
     ) -> None:
+        if kv_codec not in VALID_KV_CODECS:
+            raise ValueError(
+                f"Unsupported kv_codec {kv_codec!r}; expected one of {VALID_KV_CODECS}"
+            )
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
         self.min_prefix_tokens = int(min_prefix_tokens)
@@ -188,6 +200,7 @@ class ImplicitRadixCache:
         self.ram_ttl_seconds = float(ram_ttl_seconds)
         self.rope_layout = rope_layout
         self.k8v4_group_size = int(k8v4_group_size)
+        self.kv_codec = str(kv_codec)
         self.pin_sink_blocks = max(0, int(pin_sink_blocks))
         self.expand_right_neighbor = bool(expand_right_neighbor)
         self.leaf_centroids = max(1, int(leaf_centroids))
@@ -675,12 +688,13 @@ class ImplicitRadixCache:
                     )
                     leaf_slots = ()
 
-                # Asymmetric k8v4 quantization for Tier 2 NVMe SSD cold backing
+                # Tier 2 quantized KV cold backing (k8v4, k8v4_fwht_v, k4v4_fwht_lut, or k4v4_kvlinc)
                 k8v4_blk = quantize_k8v4(
                     k_raw,
                     v_raw,
                     group_size=self.k8v4_group_size,
                     rope_layout=self.rope_layout,
+                    codec=self.kv_codec,
                 )
                 k8v4_key = (
                     blk.content_hash

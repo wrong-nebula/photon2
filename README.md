@@ -18,7 +18,7 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 
 ### What ships today vs. roadmap
 
-- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe `k8v4`, Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with **hybrid 64-bit Byte-Engram + in-flight Tier 0 `<q, k_summary>` semantic block routing**, **Exact Log-Sum-Exp Softmax Pool + unbalanced FPS L2 K-Means**, **training-free Layer-Selective Retrieval Tiering**, **KVA 75% Split Prefill** (`O(chunk_size)` streaming host RAM), frozen PyTorch/HuggingFace attention & recurrent hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE, and Qwen3.5 3:1 Gated DeltaNet** with seekable NVMe milestones on Apple MPS, CUDA, & CPU), portable C11 shared library + **C++17 `llama.cpp`/GGML hook, Zero-Python Byte-Engram scorer, and upstream patch** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
+- **Working & tested today:** Canonical 4-zone prefix compiler (`canonical` + `chatml`), 3-tier radix cache with restart persistence and AES-256-GCM NVMe backing (**`k8v4`**, default Signed-FWHT Lloyd-Max **`k8v4_fwht_v`**, and **`k4v4_kvlinc`** `3.7×` 4-bit K+V codecs), Block-0 sink pinning and right-neighbor boundary guard, Copy-on-Write Fork-on-Query with **hybrid 64-bit Byte-Engram + in-flight Tier 0 `<q, k_summary>` semantic block routing**, **Exact Log-Sum-Exp Softmax Pool + unbalanced FPS L2 K-Means**, **training-free Layer-Selective Retrieval Tiering**, **KVA 75% Split Prefill** (`O(chunk_size)` streaming host RAM), frozen PyTorch/HuggingFace attention & recurrent hooks (**Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 5:1 hybrid SWA, SmolLM3 NoPE, and Qwen3.5 3:1 Gated DeltaNet** with seekable NVMe milestones on Apple MPS, CUDA, & CPU), portable C11 shared library (ABI v1.1 with native Signed-FWHT, 4-bit Lloyd-Max LUT, & per-channel 4-bit K kernels) + **C++17 `llama.cpp`/GGML hook, Zero-Python Byte-Engram scorer, and upstream patch** ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)), Hybrid Router, HTTP/SSE gateway, live telemetry dashboard, and a turnkey **Google Colab GPU benchmark notebook** ([`notebooks/photon2_colab_32k_eval.ipynb`](https://colab.research.google.com/github/wrong-nebula/photon2/blob/main/notebooks/photon2_colab_32k_eval.ipynb)).
 - **Next up after `v0.1.0`:** Upstream `llama.cpp` PR review, 64K–128K A100/L4 multi-turn serving benchmarks, and fused CUDA/Metal SDPA kernels for Tier 0 log-mass bias.
 
 ## Who it's for
@@ -34,7 +34,7 @@ See [`SPEC.md`](SPEC.md) for the full 5-layer specification.
 # Optional: compile the portable C11 kernels (2.4x–7.4x faster than NumPy)
 python3 scripts/build_native.py
 
-# Run the test suite (52 tests: Python, NumPy, PyTorch, Gemma3/SmolLM3/Qwen3/Qwen3.5-DeltaNet, KVA 75%, LSE/FPS, Layer Tiering, Hybrid Semantic, C11, HTTP/SSE)
+# Run the test suite (60 tests: Python, NumPy, PyTorch, Gemma3/SmolLM3/Qwen3/Qwen3.5-DeltaNet, KVA 75%, LSE/FPS, Layer Tiering, Hybrid Semantic, FWHT/k4v4, C11, HTTP/SSE)
 PYTHONPATH=src pytest -q
 
 # Run the 3-suite evaluation harness and microbenchmarks
@@ -81,6 +81,9 @@ For **cold prefills**, streaming **KVA 75% Split Prefill** (`kva_split_ratio=0.7
 For **higher-fidelity Tier 0 compaction & lower per-layer `k8v4` bandwidth** (inspired by MSA2, `arXiv:2612.07395`, verified on Apple MPS over true post-`</think>` answer tokens with `0` Zero-Breaker violations):
 - **Exact Log-Sum-Exp Softmax Pool (`calibrate_query_probe`) + Unbalanced FPS L2 K-Means:** Weighting leaf/superblock slots by $\hat{\mathbf{q}} = \mathbb{E}[\mathbf{q}]$ with entropy-matched effective mass $m_{\text{eff}} = \exp(H(p)) \le T$ conserves $\log Z(\hat{\mathbf{q}})$ associatively without outlier-mass overestimation. On QK-Norm `Qwen3-0.6B` at **zero extra VRAM (`1×1`)**, `k0` compressed-only answer-token KL drops **4.6×** (`18.95 → 4.14`, cosine `0.100 → 0.700`), `k4` KL drops **32.6%** (`0.2121 → 0.1429`, `100%` Top-1), and `k8` KL drops **27.8%** (`0.0930 → 0.0671`); adding FPS (`2×2`) cuts `k0` KL **5.8×** (`18.95 → 3.26`). On non-QK-Norm `Qwen2.5-0.5B`, `v_norm` stays tighter at `k4` (`0.0276` vs `0.0464`, both `3/3` needles), so probing is opt-in.
 - **Training-Free Layer-Selective Retrieval Tiering (`profile_retrieval_layers` / `set_layer_tiering`):** One frozen calibration pass ranks layers by exact local compression drift $\Delta_l$ (outperforming bottom-25% controls by **5×** lower KL on `Qwen2.5-0.5B` and **2×** on `Qwen3-0.6B + LSE`). Promoting full `k=8` evidence on only the top `25%` retrieval layers while non-critical layers promote Block 0 sink + top-1 anchor (with right-neighbor guard and exact per-layer inclusion-exclusion) cuts promoted raw `k8v4` layer-block transfers by **50.8%–58.9%** while keeping **`3/3` exact needles** on `Qwen2.5-0.5B` (`cos = 0.965`) and **`100%` Top-1** parity on `Qwen3-0.6B` (`cos = 0.946`).
+- **Tier 2 KV Codec A/B — Signed-FWHT `k8v4_fwht_v` & `k4v4_kvlinc` ([`scripts/eval_kv_codec_ab.py`](scripts/eval_kv_codec_ab.py), native C11 ABI v1.1, `0` Zero-Breaker violations across all arms):**
+  - **`k8v4_fwht_v` (default in `ImplicitRadixCache`):** Applies an orthogonal deterministic Signed Walsh-Hadamard pre-rotation (`FWHT`) + 16-level $\mathcal{N}(0,1)$ Lloyd-Max 4-bit LUT with 1 FP16 RMS scale per token to `V`. Uses **fewer bytes than `k8v4`** (`2.51×–2.54×` vs `2.46×`), cuts `V_MSE` by **`14.4%–33.7%`** across `Qwen2.5-0.5B`, `Qwen3-0.6B`, and `SmolLM2-135M`, slashes isolated full-restore logit KL (`AllKL`) by **`52.2%`** on `Qwen2.5-0.5B` (`0.0067 → 0.0032`, `3/3` needles) and **`60.4%`** on `Qwen3-0.6B` (`0.1501 → 0.0595`, `k8` AnsKL `-36.0%`), and transparently reads legacy v1 `.k8v4` files.
+  - **`k4v4_kvlinc` vs `k4v4_fwht_lut` (`3.66×–3.71×` vs BF16, `-33%` SSD vs `k8v4`):** Following KVLinC (`arXiv:2510.05373`), quantizing `K` per-channel asymmetrically **without** Hadamard (`Q_C(K)`) + Signed-FWHT Lloyd-Max LUT on `V` (`Q_T(V H)`) beats naive Hadamard-on-Keys (`k4v4_fwht_lut`) by **`198×` lower `AllKL`** on `Qwen2.5-0.5B` (`0.0390` vs `7.7383`, `3/3` vs `1/3` needles) and **`103×` lower `AllKL`** on `Qwen3-0.6B` (`0.1668` vs `17.1890`, within `0.017` nats of 8-bit `k8v4` while cutting SSD bytes `33.7%` and running C11 dequant `31.5%` faster at `7.25 ms/blk`).
 
 ![Multi-Model Apple M1 Validation, MLX Proxy & KVA 75% Split Prefill](docs/assets/benchmark-multimodel.svg)
 
@@ -142,20 +145,20 @@ Using the same append-only 4-zone prefix layout across local and cloud turns (`p
 | :--- | :--- |
 | [`SPEC.md`](SPEC.md) | Formal IPC-PHOTON v1 open specification |
 | [`include/photon2_cache_abi.h`](include/photon2_cache_abi.h) | Portable C11 ABI for `llama.cpp` / GGML / Rust backends |
-| [`csrc/photon2_core.c`](csrc/photon2_core.c) | Zero-dependency C11 kernels (`k8v4`, Pre-RoPE, Zero-Breaker Semigroup, 64-bit hash) |
+| [`csrc/photon2_core.c`](csrc/photon2_core.c) | Zero-dependency C11 kernels (`k8v4`, Signed-FWHT + 4-bit Lloyd-Max LUT, per-channel 4-bit K, Pre-RoPE, Zero-Breaker Semigroup, 64-bit hash) |
 | [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML hook, Zero-Python Byte-Engram scorer, upstream patch & apply script, and CTest suites |
 | [`src/photon2/recurrent.py`](src/photon2/recurrent.py) | Native Gated DeltaNet / `Qwen3_5GatedDeltaNet` hooks with seekable `(conv_state, recurrent_state)` NVMe milestones |
 | [`notebooks/photon2_colab_32k_eval.ipynb`](notebooks/photon2_colab_32k_eval.ipynb) | Turnkey Google Colab T4/L4/A100 notebook (`Gemma 3`, `SmolLM3`, `Qwen3`, `8K–128K` scaling) |
 | [`src/photon2/prefix_compiler.py`](src/photon2/prefix_compiler.py) | 4-Zone Prefix Compiler (`canonical` + `chatml`), Cache-Bust Auditor, Append-Only Ledger |
 | [`src/photon2/byte_engram.py`](src/photon2/byte_engram.py) | O(1)-forkable 64-bit UTF-8 Byte-Engram Index (2-hop bridge, proximity synergy, rescue) |
-| [`src/photon2/k8v4.py`](src/photon2/k8v4.py) | Asymmetric INT8-Key / Packed-INT4-Value codec, Pre-RoPE rotation, AES-256-GCM NVMe store |
+| [`src/photon2/k8v4.py`](src/photon2/k8v4.py) | Tier 2 KV codecs (`k8v4`, Signed-FWHT `k8v4_fwht_v`, `k4v4_kvlinc`, `k4v4_fwht_lut`), Pre-RoPE rotation, AES-256-GCM NVMe store |
 | [`src/photon2/semigroup.py`](src/photon2/semigroup.py) | Mass-conserving & Exact Log-Sum-Exp Semigroup Compactor, Unbalanced FPS L2 K-Means, Causal Welford DC, Zero-Breaker Guard |
 | [`src/photon2/radix_cache.py`](src/photon2/radix_cache.py) | 3-Tier Implicit Radix Prefix Cache, Sink Pinning, Boundary Guard, Fork-on-Query & Layer-Tiered Scratchpads |
 | [`src/photon2/torch_engine.py`](src/photon2/torch_engine.py) | Frozen PyTorch/HF attention hook (Llama, Qwen2.5, Qwen3 QK-norm, Gemma 3 SWA, SmolLM3 NoPE, layer profiler, O(1) decode) |
 | [`src/photon2/backends.py`](src/photon2/backends.py) | `.photon` v2 Manifest, Local PHOTON, Gemini 4 Interactions, OpenAI/MLX-compatible passthrough |
 | [`src/photon2/router.py`](src/photon2/router.py) | Hybrid Router (`< 2,050` local deflection, Prime-Then-Parallel fan-out, privacy guard, escalation) |
 | [`src/photon2/server.py`](src/photon2/server.py) & [`dashboard.py`](src/photon2/dashboard.py) | Zero-dependency HTTP/SSE Gateway and Live Telemetry Web Dashboard |
-| [`scripts/eval_pretrained_hf.py`](scripts/eval_pretrained_hf.py) & [`eval_mlx_proxy.py`](scripts/eval_mlx_proxy.py) | Reproducible pretrained HuggingFace and MLX proxy evaluation scripts |
+| [`scripts/eval_pretrained_hf.py`](scripts/eval_pretrained_hf.py), [`eval_kv_codec_ab.py`](scripts/eval_kv_codec_ab.py) & [`eval_mlx_proxy.py`](scripts/eval_mlx_proxy.py) | Reproducible pretrained HuggingFace, Tier 2 KV codec A/B, and MLX proxy evaluation scripts |
 
 ## License & Intellectual Property Notice
 

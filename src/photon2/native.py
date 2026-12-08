@@ -12,7 +12,7 @@ import platform
 
 import numpy as np
 
-from .k8v4 import K8V4Block, _effective_group_size
+from .k8v4 import FWHT_DEFAULT_SEED, K8V4Block, VALID_KV_CODECS, _effective_group_size
 from .semigroup import SemigroupSummary
 from .types import RoPELayout
 
@@ -109,14 +109,94 @@ def _load_library() -> ctypes.CDLL | None:
     lib.p2_hash_bytes_64.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
     lib.p2_hash_bytes_64.restype = ctypes.c_uint64
 
+    # ABI v1.1 additive Signed-FWHT + 4-bit Lloyd-Max LUT / Per-Channel K kernels
+    if hasattr(lib, "p2_fwht_signed_inplace"):
+        c_i8_p = ctypes.POINTER(ctypes.c_int8)
+        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        c_u16_p = ctypes.POINTER(ctypes.c_uint16)
+
+        lib.p2_fwht_signed_inplace.argtypes = [
+            c_f32_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_int,
+        ]
+        lib.p2_fwht_signed_inplace.restype = ctypes.c_int
+
+        lib.p2_k8_quantize.argtypes = [
+            c_f32_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_i8_p,
+            c_u16_p,
+        ]
+        lib.p2_k8_quantize.restype = ctypes.c_int
+
+        lib.p2_k8_dequantize.argtypes = [
+            c_i8_p,
+            c_u16_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_f32_p,
+        ]
+        lib.p2_k8_dequantize.restype = ctypes.c_int
+
+        lib.p2_fwht_lut4_quantize.argtypes = [
+            c_f32_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            c_u8_p,
+            c_u16_p,
+        ]
+        lib.p2_fwht_lut4_quantize.restype = ctypes.c_int
+
+        lib.p2_fwht_lut4_dequantize.argtypes = [
+            c_u8_p,
+            c_u16_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            c_f32_p,
+        ]
+        lib.p2_fwht_lut4_dequantize.restype = ctypes.c_int
+
+        lib.p2_k4_per_channel_quantize.argtypes = [
+            c_f32_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_u8_p,
+            c_u16_p,
+        ]
+        lib.p2_k4_per_channel_quantize.restype = ctypes.c_int
+
+        lib.p2_k4_per_channel_dequantize.argtypes = [
+            c_u8_p,
+            c_u16_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_f32_p,
+        ]
+        lib.p2_k4_per_channel_dequantize.restype = ctypes.c_int
+
     return lib
 
 
 _LIB: ctypes.CDLL | None = _load_library()
+_HAS_CODEC_V2: bool = _LIB is not None and hasattr(_LIB, "p2_fwht_signed_inplace")
 
 
 def native_available() -> bool:
     return _LIB is not None
+
+
+def native_codec_v2_available() -> bool:
+    return _HAS_CODEC_V2
 
 
 def _require_lib() -> ctypes.CDLL:
@@ -125,6 +205,43 @@ def _require_lib() -> ctypes.CDLL:
             "Native C11 library _libphoton2 is not built. Run `python3 scripts/build_native.py`."
         )
     return _LIB
+
+
+def _require_codec_v2_lib() -> ctypes.CDLL:
+    lib = _require_lib()
+    if not _HAS_CODEC_V2:
+        raise RuntimeError(
+            "Native C11 library _libphoton2 is outdated (missing ABI v1.1 FWHT/k4v4 symbols). "
+            "Rebuild with `python3 scripts/build_native.py`."
+        )
+    return lib
+
+
+def native_fwht_signed(
+    x: np.ndarray,
+    *,
+    seed: int = FWHT_DEFAULT_SEED,
+    inverse: bool = False,
+) -> np.ndarray:
+    """Apply Signed Walsh-Hadamard pre-rotation along the last axis via native C11 kernel."""
+    lib = _require_codec_v2_lib()
+    out = np.ascontiguousarray(x, dtype=np.float32).copy()
+    if out.ndim == 0:
+        raise ValueError("native_fwht_signed requires at least 1D input")
+    dim = int(out.shape[-1])
+    n_vecs = int(out.size // dim) if dim > 0 else 0
+    if n_vecs == 0 or dim == 0:
+        return out
+    rc = lib.p2_fwht_signed_inplace(
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        n_vecs,
+        dim,
+        ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+        1 if inverse else 0,
+    )
+    if rc != _P2_OK:
+        raise RuntimeError(f"p2_fwht_signed_inplace failed with status {rc}")
+    return out
 
 
 def _rope_to_c(layout: RoPELayout) -> int:
@@ -137,9 +254,12 @@ def native_quantize_k8v4(
     *,
     group_size: int = 32,
     rope_layout: RoPELayout = RoPELayout.POST_ROPE,
+    codec: str = "k8v4",
 ) -> K8V4Block:
-    """Quantize `(H_kv, T, D)` float32 K/V arrays using the native C11 k8v4 kernel."""
-    lib = _require_lib()
+    """Quantize `(H_kv, T, D)` float32 K/V arrays using native C11 Tier 2 codec kernels."""
+    if codec not in VALID_KV_CODECS:
+        raise ValueError(f"Unsupported kv codec {codec!r}; expected one of {VALID_KV_CODECS}")
+    lib = _require_lib() if codec == "k8v4" else _require_codec_v2_lib()
     k_c = np.ascontiguousarray(k, dtype=np.float32)
     v_c = np.ascontiguousarray(v, dtype=np.float32)
     if k_c.ndim != 3 or k_c.shape != v_c.shape:
@@ -148,30 +268,111 @@ def native_quantize_k8v4(
     h_kv, t_len, d = k_c.shape
     g = _effective_group_size(d, group_size)
     n_groups = d // g
+    n_vecs = h_kv * t_len
+    seed_u64 = ctypes.c_uint64(FWHT_DEFAULT_SEED)
 
-    k_q = np.empty((h_kv, t_len, d), dtype=np.int8)
-    k_scale_u16 = np.empty((h_kv, t_len, n_groups, 1), dtype=np.uint16)
-    v_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
-    v_scale_u16 = np.empty((h_kv, t_len, n_groups, 1), dtype=np.uint16)
+    if codec == "k8v4":
+        k_q = np.empty((h_kv, t_len, d), dtype=np.int8)
+        k_scale_u16 = np.empty((h_kv, t_len, n_groups, 1), dtype=np.uint16)
+        v_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        v_scale_u16 = np.empty((h_kv, t_len, n_groups, 1), dtype=np.uint16)
 
-    blk_c = _P2K8V4BlockC(
-        n_heads_kv=h_kv,
-        n_tokens=t_len,
-        head_dim=d,
-        group_size=g,
-        rope_layout=_rope_to_c(rope_layout),
-        k_int8=k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-        k_scales_fp16=k_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-        v_packed_int4=v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        v_scales_fp16=v_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-    )
-    rc = lib.p2_k8v4_quantize(
-        k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ctypes.byref(blk_c),
-    )
-    if rc != _P2_OK:
-        raise RuntimeError(f"p2_k8v4_quantize failed with status {rc}")
+        blk_c = _P2K8V4BlockC(
+            n_heads_kv=h_kv,
+            n_tokens=t_len,
+            head_dim=d,
+            group_size=g,
+            rope_layout=_rope_to_c(rope_layout),
+            k_int8=k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            k_scales_fp16=k_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            v_packed_int4=v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_scales_fp16=v_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        rc = lib.p2_k8v4_quantize(
+            k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(blk_c),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k8v4_quantize failed with status {rc}")
+    elif codec == "k8v4_fwht_v":
+        k_q = np.empty((h_kv, t_len, d), dtype=np.int8)
+        k_scale_u16 = np.empty((h_kv, t_len, n_groups, 1), dtype=np.uint16)
+        v_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        v_scale_u16 = np.empty((h_kv, t_len, 1, 1), dtype=np.uint16)
+
+        rc = lib.p2_k8_quantize(
+            k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            n_vecs,
+            d,
+            g,
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            k_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k8_quantize failed with status {rc}")
+        rc = lib.p2_fwht_lut4_quantize(
+            v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_quantize(V) failed with status {rc}")
+    elif codec == "k4v4_fwht_lut":
+        k_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        k_scale_u16 = np.empty((h_kv, t_len, 1, 1), dtype=np.uint16)
+        v_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        v_scale_u16 = np.empty((h_kv, t_len, 1, 1), dtype=np.uint16)
+
+        rc = lib.p2_fwht_lut4_quantize(
+            k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            n_vecs,
+            d,
+            seed_u64,
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            k_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_quantize(K) failed with status {rc}")
+        rc = lib.p2_fwht_lut4_quantize(
+            v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_quantize(V) failed with status {rc}")
+    else:  # codec == "k4v4_kvlinc"
+        k_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        k_scale_u16 = np.empty((h_kv, 2, d), dtype=np.uint16)
+        v_q = np.empty((h_kv, t_len, d // 2), dtype=np.uint8)
+        v_scale_u16 = np.empty((h_kv, t_len, 1, 1), dtype=np.uint16)
+
+        rc = lib.p2_k4_per_channel_quantize(
+            k_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            h_kv,
+            t_len,
+            d,
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            k_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k4_per_channel_quantize failed with status {rc}")
+        rc = lib.p2_fwht_lut4_quantize(
+            v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_scale_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_quantize(V) failed with status {rc}")
 
     return K8V4Block(
         k_q=k_q,
@@ -181,6 +382,7 @@ def native_quantize_k8v4(
         group_size=g,
         orig_shape=(h_kv, t_len, d),
         rope_layout=rope_layout,
+        codec=codec,
     )
 
 
@@ -190,12 +392,17 @@ def native_dequantize_k8v4(
     target_position_offset: int | None = None,
     theta_base: float = 10000.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Dequantize a 3D `K8V4Block` using the native C11 kernel (plus C11 Pre-RoPE rotation)."""
-    lib = _require_lib()
+    """Dequantize a 3D `K8V4Block` using native C11 kernels (plus C11 Pre-RoPE rotation)."""
+    codec = block.codec
+    if codec not in VALID_KV_CODECS:
+        raise ValueError(f"Unsupported kv codec {codec!r}")
+    lib = _require_lib() if codec == "k8v4" else _require_codec_v2_lib()
     if len(block.orig_shape) != 3:
         raise ValueError(f"Expected 3D K8V4Block, got shape {block.orig_shape}")
     h_kv, t_len, d = block.orig_shape
-    k_q = np.ascontiguousarray(block.k_q, dtype=np.int8)
+    n_vecs = h_kv * t_len
+    seed_u64 = ctypes.c_uint64(FWHT_DEFAULT_SEED)
+
     k_sc = np.ascontiguousarray(block.k_scale, dtype=np.float16).view(np.uint16)
     v_q = np.ascontiguousarray(block.v_q, dtype=np.uint8)
     v_sc = np.ascontiguousarray(block.v_scale, dtype=np.float16).view(np.uint16)
@@ -203,24 +410,92 @@ def native_dequantize_k8v4(
     k_out = np.empty((h_kv, t_len, d), dtype=np.float32)
     v_out = np.empty((h_kv, t_len, d), dtype=np.float32)
 
-    blk_c = _P2K8V4BlockC(
-        n_heads_kv=h_kv,
-        n_tokens=t_len,
-        head_dim=d,
-        group_size=block.group_size,
-        rope_layout=_rope_to_c(block.rope_layout),
-        k_int8=k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-        k_scales_fp16=k_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-        v_packed_int4=v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        v_scales_fp16=v_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-    )
-    rc = lib.p2_k8v4_dequantize(
-        ctypes.byref(blk_c),
-        k_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        v_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-    )
-    if rc != _P2_OK:
-        raise RuntimeError(f"p2_k8v4_dequantize failed with status {rc}")
+    if codec == "k8v4":
+        k_q = np.ascontiguousarray(block.k_q, dtype=np.int8)
+        blk_c = _P2K8V4BlockC(
+            n_heads_kv=h_kv,
+            n_tokens=t_len,
+            head_dim=d,
+            group_size=block.group_size,
+            rope_layout=_rope_to_c(block.rope_layout),
+            k_int8=k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            k_scales_fp16=k_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            v_packed_int4=v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_scales_fp16=v_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+        rc = lib.p2_k8v4_dequantize(
+            ctypes.byref(blk_c),
+            k_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            v_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k8v4_dequantize failed with status {rc}")
+    elif codec == "k8v4_fwht_v":
+        k_q = np.ascontiguousarray(block.k_q, dtype=np.int8)
+        rc = lib.p2_k8_dequantize(
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            k_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            n_vecs,
+            d,
+            block.group_size,
+            k_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k8_dequantize failed with status {rc}")
+        rc = lib.p2_fwht_lut4_dequantize(
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_dequantize(V) failed with status {rc}")
+    elif codec == "k4v4_fwht_lut":
+        k_q = np.ascontiguousarray(block.k_q, dtype=np.uint8)
+        rc = lib.p2_fwht_lut4_dequantize(
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            k_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            n_vecs,
+            d,
+            seed_u64,
+            k_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_dequantize(K) failed with status {rc}")
+        rc = lib.p2_fwht_lut4_dequantize(
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_dequantize(V) failed with status {rc}")
+    else:  # codec == "k4v4_kvlinc"
+        k_q = np.ascontiguousarray(block.k_q, dtype=np.uint8)
+        rc = lib.p2_k4_per_channel_dequantize(
+            k_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            k_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            h_kv,
+            t_len,
+            d,
+            k_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_k4_per_channel_dequantize failed with status {rc}")
+        rc = lib.p2_fwht_lut4_dequantize(
+            v_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            v_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            n_vecs,
+            d,
+            seed_u64,
+            v_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != _P2_OK:
+            raise RuntimeError(f"p2_fwht_lut4_dequantize(V) failed with status {rc}")
 
     if block.rope_layout == RoPELayout.PRE_ROPE and target_position_offset is not None:
         rc = lib.p2_apply_rope_inplace(

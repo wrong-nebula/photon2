@@ -17,7 +17,8 @@ extern "C" {
 #endif
 
 #define PHOTON2_ABI_VERSION_MAJOR 1
-#define PHOTON2_ABI_VERSION_MINOR 0
+#define PHOTON2_ABI_VERSION_MINOR 1
+#define PHOTON2_FWHT_DEFAULT_SEED 0x5032465748540001ULL
 
 typedef enum p2_status {
     P2_OK = 0,
@@ -148,6 +149,79 @@ p2_status_t p2_apply_rope_inplace(
     uint32_t head_dim,
     int32_t position_offset,
     float theta_base
+);
+
+/* Orthogonal Signed Walsh-Hadamard pre-rotation (block-diagonal on largest pow2 divisor of dim).
+ * Forward (inverse == 0): y = H_B (s * x).
+ * Inverse (inverse != 0): x = s * (H_B y).
+ */
+p2_status_t p2_fwht_signed_inplace(
+    float *data_fp32,
+    size_t n_vecs,
+    uint32_t dim,
+    uint64_t seed,
+    int inverse
+);
+
+/* Standalone per-group symmetric INT8 K quantize / dequantize (shared by k8v4_fwht_v). */
+p2_status_t p2_k8_quantize(
+    const float *k_fp32,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint32_t group_size,
+    int8_t *out_k_int8,
+    uint16_t *out_k_scales_fp16
+);
+
+p2_status_t p2_k8_dequantize(
+    const int8_t *k_int8,
+    const uint16_t *k_scales_fp16,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint32_t group_size,
+    float *out_k_fp32
+);
+
+/* Signed-FWHT + 4-bit optimal N(0,1) Lloyd-Max LUT quantize / dequantize (TurboQuant-style).
+ * Stores packed nibbles [n_vecs, head_dim / 2] and per-vector FP16 RMS scales [n_vecs].
+ */
+p2_status_t p2_fwht_lut4_quantize(
+    const float *in_fp32,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint64_t seed,
+    uint8_t *out_packed_u4,
+    uint16_t *out_rms_scales_fp16
+);
+
+p2_status_t p2_fwht_lut4_dequantize(
+    const uint8_t *packed_u4,
+    const uint16_t *rms_scales_fp16,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint64_t seed,
+    float *out_fp32
+);
+
+/* KVLinC-style per-channel asymmetric 4-bit K quantize / dequantize (no Hadamard on K).
+ * params_fp16 layout: [n_heads_kv, 2, head_dim] where [h, 0, d] = scale, [h, 1, d] = min.
+ */
+p2_status_t p2_k4_per_channel_quantize(
+    const float *k_fp32,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint8_t *out_packed_u4,
+    uint16_t *out_params_fp16
+);
+
+p2_status_t p2_k4_per_channel_dequantize(
+    const uint8_t *packed_u4,
+    const uint16_t *params_fp16,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    float *out_k_fp32
 );
 
 /* Convex-hull Zero-Breaker guarded semigroup block compaction, merge & audit */

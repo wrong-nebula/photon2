@@ -246,6 +246,455 @@ p2_status_t p2_apply_rope_inplace(
     return P2_OK;
 }
 
+/* ---------- Signed Walsh-Hadamard Pre-Rotation & 4-Bit Lloyd-Max / Per-Channel Codecs ---------- */
+
+/* Exact analytical 16-level N(0, 1) Lloyd-Max quantizer (SNR = 20.222 dB, MSE = 0.009501). */
+static const float P2_LUT4_CENTROIDS[16] = {
+    -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
+    -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+     0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+     1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f
+};
+
+static const float P2_LUT4_THRESH[15] = {
+    -2.4008034f, -1.8435318f, -1.4371388f, -1.0992858f,
+    -0.7995498f, -0.5224037f, -0.2582217f,  0.0000000f,
+     0.2582217f,  0.5224037f,  0.7995498f,  1.0992858f,
+     1.4371388f,  1.8435318f,  2.4008034f
+};
+
+static inline uint64_t p2_splitmix64(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline uint32_t p2_largest_pow2_divisor(uint32_t dim) {
+    return dim & (~dim + 1u);
+}
+
+static inline void p2_fill_fwht_signs(float *signs, uint32_t dim, uint64_t seed) {
+    for (uint32_t j = 0u; j < dim; ++j) {
+        uint64_t r = p2_splitmix64(seed + (uint64_t)j);
+        signs[j] = ((r & 1ULL) == 0ULL) ? 1.0f : -1.0f;
+    }
+}
+
+static inline void p2_fwht_butterfly_1d(float *buf, uint32_t b, float norm) {
+    for (uint32_t h = 1u; h < b; h <<= 1u) {
+        const uint32_t step = h << 1u;
+        for (uint32_t i = 0u; i < b; i += step) {
+            for (uint32_t j = 0u; j < h; ++j) {
+                float a = buf[i + j];
+                float c = buf[i + j + h];
+                buf[i + j] = a + c;
+                buf[i + j + h] = a - c;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < b; ++i) {
+        buf[i] *= norm;
+    }
+}
+
+static inline uint32_t p2_lut4_quant_scalar(float x) {
+    uint32_t idx = (x >= P2_LUT4_THRESH[7]) ? 8u : 0u;
+    idx += (x >= P2_LUT4_THRESH[idx + 3u]) ? 4u : 0u;
+    idx += (x >= P2_LUT4_THRESH[idx + 1u]) ? 2u : 0u;
+    idx += (x >= P2_LUT4_THRESH[idx]) ? 1u : 0u;
+    return idx;
+}
+
+static inline float p2_clamp_f32(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+p2_status_t p2_fwht_signed_inplace(
+    float *data_fp32,
+    size_t n_vecs,
+    uint32_t dim,
+    uint64_t seed,
+    int inverse
+) {
+    if (!data_fp32 || dim == 0u) return P2_ERR_INVALID_ARG;
+    if (n_vecs == 0u) return P2_OK;
+
+    const uint32_t b = p2_largest_pow2_divisor(dim);
+    if (b < 2u) {
+        return P2_OK; /* Odd dim: orthogonal identity fallback */
+    }
+
+    float signs_stack[512];
+    float *signs = signs_stack;
+    if (dim > 512u) {
+        signs = (float *)malloc((size_t)dim * sizeof(float));
+        if (!signs) return P2_ERR_OUT_OF_MEMORY;
+    }
+    p2_fill_fwht_signs(signs, dim, seed);
+    const float norm = 1.0f / sqrtf((float)b);
+
+    for (size_t v = 0u; v < n_vecs; ++v) {
+        float *row = data_fp32 + v * (size_t)dim;
+        if (!inverse) {
+            for (uint32_t j = 0u; j < dim; ++j) {
+                row[j] *= signs[j];
+            }
+            for (uint32_t off = 0u; off < dim; off += b) {
+                p2_fwht_butterfly_1d(row + off, b, norm);
+            }
+        } else {
+            for (uint32_t off = 0u; off < dim; off += b) {
+                p2_fwht_butterfly_1d(row + off, b, norm);
+            }
+            for (uint32_t j = 0u; j < dim; ++j) {
+                row[j] *= signs[j];
+            }
+        }
+    }
+
+    if (signs != signs_stack) free(signs);
+    return P2_OK;
+}
+
+p2_status_t p2_k8_quantize(
+    const float *k_fp32,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint32_t group_size,
+    int8_t *out_k_int8,
+    uint16_t *out_k_scales_fp16
+) {
+    if (!k_fp32 || !out_k_int8 || !out_k_scales_fp16) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || group_size == 0u || (head_dim % group_size) != 0u) {
+        return P2_ERR_ALIGNMENT;
+    }
+    const uint32_t n_groups = head_dim / group_size;
+    for (size_t row = 0u; row < n_vecs; ++row) {
+        const float *k_row = k_fp32 + row * (size_t)head_dim;
+        int8_t *kq_row = out_k_int8 + row * (size_t)head_dim;
+        uint16_t *ks_row = out_k_scales_fp16 + row * (size_t)n_groups;
+
+        for (uint32_t grp = 0u; grp < n_groups; ++grp) {
+            const uint32_t base = grp * group_size;
+            float k_amax = 0.0f;
+            for (uint32_t j = 0u; j < group_size; ++j) {
+                float ak = fabsf(k_row[base + j]);
+                if (ak > k_amax) k_amax = ak;
+            }
+            float k_sc_f32 = k_amax / 127.0f;
+            if (k_sc_f32 < 1e-6f) k_sc_f32 = 1e-6f;
+            if (k_sc_f32 > 65504.0f) k_sc_f32 = 65504.0f;
+            uint16_t k_sc_h = p2_f32_to_f16(k_sc_f32);
+            ks_row[grp] = k_sc_h;
+            float k_inv = 1.0f / p2_f16_to_f32(k_sc_h);
+
+            for (uint32_t j = 0u; j < group_size; ++j) {
+                int32_t qk = (int32_t)lrintf(k_row[base + j] * k_inv);
+                kq_row[base + j] = (int8_t)p2_clamp_i32(qk, -127, 127);
+            }
+        }
+    }
+    return P2_OK;
+}
+
+p2_status_t p2_k8_dequantize(
+    const int8_t *k_int8,
+    const uint16_t *k_scales_fp16,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint32_t group_size,
+    float *out_k_fp32
+) {
+    if (!k_int8 || !k_scales_fp16 || !out_k_fp32) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || group_size == 0u || (head_dim % group_size) != 0u) {
+        return P2_ERR_ALIGNMENT;
+    }
+    const uint32_t n_groups = head_dim / group_size;
+    for (size_t row = 0u; row < n_vecs; ++row) {
+        const int8_t *kq_row = k_int8 + row * (size_t)head_dim;
+        const uint16_t *ks_row = k_scales_fp16 + row * (size_t)n_groups;
+        float *k_out = out_k_fp32 + row * (size_t)head_dim;
+
+        for (uint32_t grp = 0u; grp < n_groups; ++grp) {
+            const uint32_t base = grp * group_size;
+            const float k_sc = p2_f16_to_f32(ks_row[grp]);
+            for (uint32_t j = 0u; j < group_size; ++j) {
+                k_out[base + j] = (float)kq_row[base + j] * k_sc;
+            }
+        }
+    }
+    return P2_OK;
+}
+
+p2_status_t p2_fwht_lut4_quantize(
+    const float *in_fp32,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint64_t seed,
+    uint8_t *out_packed_u4,
+    uint16_t *out_rms_scales_fp16
+) {
+    if (!in_fp32 || !out_packed_u4 || !out_rms_scales_fp16) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || (head_dim % 2u) != 0u) return P2_ERR_ALIGNMENT;
+    if (n_vecs == 0u) return P2_OK;
+
+    const uint32_t b = p2_largest_pow2_divisor(head_dim);
+    const uint32_t half_d = head_dim / 2u;
+    const float norm = (b >= 2u) ? (1.0f / sqrtf((float)b)) : 1.0f;
+
+    float signs_stack[512];
+    float tmp_stack[512];
+    float *signs = signs_stack;
+    float *tmp = tmp_stack;
+    if (head_dim > 512u) {
+        signs = (float *)malloc((size_t)head_dim * sizeof(float));
+        tmp = (float *)malloc((size_t)head_dim * sizeof(float));
+        if (!signs || !tmp) {
+            free(signs);
+            free(tmp);
+            return P2_ERR_OUT_OF_MEMORY;
+        }
+    }
+    if (b >= 2u) {
+        p2_fill_fwht_signs(signs, head_dim, seed);
+    }
+
+    for (size_t row = 0u; row < n_vecs; ++row) {
+        const float *src = in_fp32 + row * (size_t)head_dim;
+        uint8_t *dst = out_packed_u4 + row * (size_t)half_d;
+
+        if (b >= 2u) {
+            for (uint32_t j = 0u; j < head_dim; ++j) {
+                tmp[j] = src[j] * signs[j];
+            }
+            for (uint32_t off = 0u; off < head_dim; off += b) {
+                p2_fwht_butterfly_1d(tmp + off, b, norm);
+            }
+        } else {
+            memcpy(tmp, src, (size_t)head_dim * sizeof(float));
+        }
+
+        double sum_sq = 0.0;
+        for (uint32_t j = 0u; j < head_dim; ++j) {
+            double v = (double)tmp[j];
+            sum_sq += v * v;
+        }
+        float rms_f = (float)sqrt(sum_sq / (double)head_dim);
+        if (rms_f < 1e-7f) {
+            out_rms_scales_fp16[row] = 0u;
+            memset(dst, 0, (size_t)half_d);
+            continue;
+        }
+        if (rms_f > 65504.0f) rms_f = 65504.0f;
+        uint16_t rms_h = p2_f32_to_f16(rms_f);
+        out_rms_scales_fp16[row] = rms_h;
+        float inv_rms = 1.0f / p2_f16_to_f32(rms_h);
+
+        for (uint32_t j = 0u; j < head_dim; j += 2u) {
+            uint32_t q0 = p2_lut4_quant_scalar(tmp[j] * inv_rms);
+            uint32_t q1 = p2_lut4_quant_scalar(tmp[j + 1u] * inv_rms);
+            dst[j / 2u] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+        }
+    }
+
+    if (signs != signs_stack) free(signs);
+    if (tmp != tmp_stack) free(tmp);
+    return P2_OK;
+}
+
+p2_status_t p2_fwht_lut4_dequantize(
+    const uint8_t *packed_u4,
+    const uint16_t *rms_scales_fp16,
+    size_t n_vecs,
+    uint32_t head_dim,
+    uint64_t seed,
+    float *out_fp32
+) {
+    if (!packed_u4 || !rms_scales_fp16 || !out_fp32) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || (head_dim % 2u) != 0u) return P2_ERR_ALIGNMENT;
+    if (n_vecs == 0u) return P2_OK;
+
+    const uint32_t b = p2_largest_pow2_divisor(head_dim);
+    const uint32_t half_d = head_dim / 2u;
+    const float norm = (b >= 2u) ? (1.0f / sqrtf((float)b)) : 1.0f;
+
+    float signs_stack[512];
+    float *signs = signs_stack;
+    if (head_dim > 512u && b >= 2u) {
+        signs = (float *)malloc((size_t)head_dim * sizeof(float));
+        if (!signs) return P2_ERR_OUT_OF_MEMORY;
+    }
+    if (b >= 2u) {
+        p2_fill_fwht_signs(signs, head_dim, seed);
+    }
+
+    for (size_t row = 0u; row < n_vecs; ++row) {
+        const uint8_t *src = packed_u4 + row * (size_t)half_d;
+        float *dst = out_fp32 + row * (size_t)head_dim;
+        const float rms = p2_f16_to_f32(rms_scales_fp16[row]);
+        if (rms == 0.0f) {
+            memset(dst, 0, (size_t)head_dim * sizeof(float));
+            continue;
+        }
+        for (uint32_t j = 0u; j < head_dim; j += 2u) {
+            uint8_t packed = src[j / 2u];
+            dst[j] = P2_LUT4_CENTROIDS[packed & 0x0Fu] * rms;
+            dst[j + 1u] = P2_LUT4_CENTROIDS[(packed >> 4) & 0x0Fu] * rms;
+        }
+        if (b >= 2u) {
+            for (uint32_t off = 0u; off < head_dim; off += b) {
+                p2_fwht_butterfly_1d(dst + off, b, norm);
+            }
+            for (uint32_t j = 0u; j < head_dim; ++j) {
+                dst[j] *= signs[j];
+            }
+        }
+    }
+
+    if (signs != signs_stack) free(signs);
+    return P2_OK;
+}
+
+p2_status_t p2_k4_per_channel_quantize(
+    const float *k_fp32,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint8_t *out_packed_u4,
+    uint16_t *out_params_fp16
+) {
+    if (!k_fp32 || !out_packed_u4 || !out_params_fp16) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || (head_dim % 2u) != 0u) return P2_ERR_ALIGNMENT;
+    if (n_heads_kv == 0u || n_tokens == 0u) return P2_OK;
+
+    const uint32_t half_d = head_dim / 2u;
+    float min_stack[512];
+    float inv_stack[512];
+    float *min_buf = min_stack;
+    float *inv_buf = inv_stack;
+    if (head_dim > 512u) {
+        min_buf = (float *)malloc((size_t)head_dim * sizeof(float));
+        inv_buf = (float *)malloc((size_t)head_dim * sizeof(float));
+        if (!min_buf || !inv_buf) {
+            free(min_buf);
+            free(inv_buf);
+            return P2_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    for (uint32_t h = 0u; h < n_heads_kv; ++h) {
+        const float *kh = k_fp32 + (size_t)h * n_tokens * head_dim;
+        uint8_t *qh = out_packed_u4 + (size_t)h * n_tokens * half_d;
+        uint16_t *sc_row = out_params_fp16 + ((size_t)h * 2u + 0u) * head_dim;
+        uint16_t *mn_row = out_params_fp16 + ((size_t)h * 2u + 1u) * head_dim;
+
+        /* Initialize channel min/max from token 0 */
+        for (uint32_t d = 0u; d < head_dim; ++d) {
+            min_buf[d] = kh[d];
+            inv_buf[d] = kh[d]; /* Temporarily holds max */
+        }
+        for (uint32_t t = 1u; t < n_tokens; ++t) {
+            const float *kt = kh + (size_t)t * head_dim;
+            for (uint32_t d = 0u; d < head_dim; ++d) {
+                float v = kt[d];
+                if (v < min_buf[d]) min_buf[d] = v;
+                if (v > inv_buf[d]) inv_buf[d] = v;
+            }
+        }
+        for (uint32_t d = 0u; d < head_dim; ++d) {
+            float mn_clamped = p2_clamp_f32(min_buf[d], -65504.0f, 65504.0f);
+            uint16_t mn_h = p2_f32_to_f16(mn_clamped);
+            float mn_f = p2_f16_to_f32(mn_h);
+            mn_row[d] = mn_h;
+            min_buf[d] = mn_f;
+
+            float span = inv_buf[d] - mn_f;
+            if (span < 1e-7f) {
+                sc_row[d] = 0u;
+                inv_buf[d] = 0.0f;
+            } else {
+                float sc_f = p2_clamp_f32(span / 15.0f, 1e-6f, 65504.0f);
+                uint16_t sc_h = p2_f32_to_f16(sc_f);
+                sc_row[d] = sc_h;
+                float sc_q = p2_f16_to_f32(sc_h);
+                inv_buf[d] = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+            }
+        }
+
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            const float *kt = kh + (size_t)t * head_dim;
+            uint8_t *qt = qh + (size_t)t * half_d;
+            for (uint32_t d = 0u; d < head_dim; d += 2u) {
+                int32_t q0 = p2_clamp_i32((int32_t)lrintf((kt[d] - min_buf[d]) * inv_buf[d]), 0, 15);
+                int32_t q1 = p2_clamp_i32(
+                    (int32_t)lrintf((kt[d + 1u] - min_buf[d + 1u]) * inv_buf[d + 1u]), 0, 15
+                );
+                qt[d / 2u] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            }
+        }
+    }
+
+    if (min_buf != min_stack) free(min_buf);
+    if (inv_buf != inv_stack) free(inv_buf);
+    return P2_OK;
+}
+
+p2_status_t p2_k4_per_channel_dequantize(
+    const uint8_t *packed_u4,
+    const uint16_t *params_fp16,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    float *out_k_fp32
+) {
+    if (!packed_u4 || !params_fp16 || !out_k_fp32) return P2_ERR_INVALID_ARG;
+    if (head_dim == 0u || (head_dim % 2u) != 0u) return P2_ERR_ALIGNMENT;
+    if (n_heads_kv == 0u || n_tokens == 0u) return P2_OK;
+
+    const uint32_t half_d = head_dim / 2u;
+    float sc_stack[512];
+    float mn_stack[512];
+    float *sc_buf = sc_stack;
+    float *mn_buf = mn_stack;
+    if (head_dim > 512u) {
+        sc_buf = (float *)malloc((size_t)head_dim * sizeof(float));
+        mn_buf = (float *)malloc((size_t)head_dim * sizeof(float));
+        if (!sc_buf || !mn_buf) {
+            free(sc_buf);
+            free(mn_buf);
+            return P2_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    for (uint32_t h = 0u; h < n_heads_kv; ++h) {
+        const uint8_t *qh = packed_u4 + (size_t)h * n_tokens * half_d;
+        float *kh = out_k_fp32 + (size_t)h * n_tokens * head_dim;
+        const uint16_t *sc_row = params_fp16 + ((size_t)h * 2u + 0u) * head_dim;
+        const uint16_t *mn_row = params_fp16 + ((size_t)h * 2u + 1u) * head_dim;
+
+        for (uint32_t d = 0u; d < head_dim; ++d) {
+            sc_buf[d] = p2_f16_to_f32(sc_row[d]);
+            mn_buf[d] = p2_f16_to_f32(mn_row[d]);
+        }
+        for (uint32_t t = 0u; t < n_tokens; ++t) {
+            const uint8_t *qt = qh + (size_t)t * half_d;
+            float *kt = kh + (size_t)t * head_dim;
+            for (uint32_t d = 0u; d < head_dim; d += 2u) {
+                uint8_t packed = qt[d / 2u];
+                kt[d] = mn_buf[d] + (float)(packed & 0x0Fu) * sc_buf[d];
+                kt[d + 1u] = mn_buf[d + 1u] + (float)((packed >> 4) & 0x0Fu) * sc_buf[d + 1u];
+            }
+        }
+    }
+
+    if (sc_buf != sc_stack) free(sc_buf);
+    if (mn_buf != mn_stack) free(mn_buf);
+    return P2_OK;
+}
+
 /* ---------- Convex-Hull Zero-Breaker Semigroup Compaction & Audit ---------- */
 
 p2_status_t p2_semigroup_compact(
