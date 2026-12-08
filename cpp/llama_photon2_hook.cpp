@@ -772,7 +772,7 @@ void ByteEngramScorer::select_evidence_blocks(
 LlamaPhoton2Hook::LlamaPhoton2Hook(const LlamaHookConfig &config)
     : cfg_(config),
       critical_layer_set_(config.critical_layers.begin(), config.critical_layers.end()),
-      bridge_(config.cache_cfg, config.shape) {}
+      bridge_(config.cache_cfg, config.shape, config.kv_codec) {}
 
 bool LlamaPhoton2Hook::is_critical_layer(uint32_t layer_idx) const noexcept {
     if (critical_layer_set_.empty()) {

@@ -36,10 +36,59 @@ namespace {
 
 using photon2::Hash128;
 using photon2::K8V4LayerBlock;
+using photon2::KvCodec;
 using photon2::SemigroupSlot;
 
 constexpr uint8_t kPk8v4Magic[8] = {'P', 'K', '8', 'V', '4', 0x01, 0x00, 0x00};
 constexpr uint32_t kPk8v4FlagEncrypted = 1u;
+constexpr uint32_t kPk8v4CodecShift = 8u;
+constexpr uint32_t kPk8v4CodecMask = 0xFFu << kPk8v4CodecShift;
+
+bool pk8v4_layer_layout(
+    KvCodec codec,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint32_t group_size,
+    size_t *out_k_bytes,
+    size_t *out_k_scale_count,
+    size_t *out_v_bytes,
+    size_t *out_v_scale_count
+) noexcept {
+    if (n_heads_kv == 0u || n_tokens == 0u || head_dim == 0u || (head_dim % 2u) != 0u ||
+        group_size == 0u || (head_dim % group_size) != 0u) {
+        return false;
+    }
+    const size_t n_rows = static_cast<size_t>(n_heads_kv) * static_cast<size_t>(n_tokens);
+    const size_t n_groups = static_cast<size_t>(head_dim / group_size);
+    const size_t half_d = static_cast<size_t>(head_dim / 2u);
+    *out_v_bytes = n_rows * half_d;
+
+    switch (codec) {
+        case KvCodec::K8V4:
+            *out_k_bytes = n_rows * head_dim;
+            *out_k_scale_count = n_rows * n_groups;
+            *out_v_scale_count = n_rows * n_groups;
+            return true;
+        case KvCodec::K8V4_FWHT_V:
+            *out_k_bytes = n_rows * head_dim;
+            *out_k_scale_count = n_rows * n_groups;
+            *out_v_scale_count = n_rows;
+            return true;
+        case KvCodec::K4V4_FWHT_LUT:
+            *out_k_bytes = n_rows * half_d;
+            *out_k_scale_count = n_rows;
+            *out_v_scale_count = n_rows;
+            return true;
+        case KvCodec::K4V4_KVLINC:
+            *out_k_bytes = n_rows * half_d;
+            *out_k_scale_count = static_cast<size_t>(n_heads_kv) * 2u * static_cast<size_t>(head_dim);
+            *out_v_scale_count = n_rows;
+            return true;
+        default:
+            return false;
+    }
+}
 
 std::atomic<uint64_t> g_tmp_file_seq{0};
 
@@ -333,6 +382,7 @@ struct p2_radix_node {
 struct p2_cache {
     p2_cache_config_t cfg{};
     photon2::GgmlModelShape shape{};
+    photon2::KvCodec kv_codec = photon2::KvCodec::K8V4;
     std::string ssd_dir;
     bool has_encryption_key = false;
     std::array<uint8_t, 32> encryption_key{};
@@ -897,9 +947,8 @@ p2_status_t p2_scratchpad_promote_k8v4(
             promoted.k_fp32_per_layer[l].resize(elems);
             promoted.v_fp32_per_layer[l].resize(elems);
 
-            const p2_k8v4_block_t c_view = qblk.view();
-            const p2_status_t dq_st = p2_k8v4_dequantize(
-                &c_view,
+            const p2_status_t dq_st = photon2::dequantize_layer_block(
+                qblk,
                 promoted.k_fp32_per_layer[l].data(),
                 promoted.v_fp32_per_layer[l].data());
             if (dq_st != P2_OK) {
@@ -1251,7 +1300,181 @@ p2_status_t audit_zero_breaker(
         out_total_checks);
 }
 
-/* ---------- Binary `.pk8v4` File Persistence ---------- */
+/* ---------- Tier 2 Codec Dispatch & Binary `.pk8v4` File Persistence ---------- */
+
+p2_status_t quantize_layer_block(
+    const float *k_fp32,
+    const float *v_fp32,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint32_t group_size,
+    p2_rope_layout_t rope_layout,
+    KvCodec codec,
+    K8V4LayerBlock *out_block
+) {
+    if (!k_fp32 || !v_fp32 || !out_block) {
+        return P2_ERR_INVALID_ARG;
+    }
+    const uint32_t eff_g = effective_group_size(head_dim, group_size);
+    size_t k_bytes = 0u, k_s_count = 0u, v_bytes = 0u, v_s_count = 0u;
+    if (!pk8v4_layer_layout(
+            codec, n_heads_kv, n_tokens, head_dim, eff_g, &k_bytes, &k_s_count, &v_bytes, &v_s_count)) {
+        return P2_ERR_ALIGNMENT;
+    }
+
+    K8V4LayerBlock blk{};
+    blk.n_heads_kv = n_heads_kv;
+    blk.n_tokens = n_tokens;
+    blk.head_dim = head_dim;
+    blk.group_size = eff_g;
+    blk.rope_layout = rope_layout;
+    blk.codec = codec;
+    blk.k_int8.resize(k_bytes);
+    blk.k_scales_fp16.resize(k_s_count);
+    blk.v_packed_int4.resize(v_bytes);
+    blk.v_scales_fp16.resize(v_s_count);
+
+    const size_t n_vecs = static_cast<size_t>(n_heads_kv) * static_cast<size_t>(n_tokens);
+    p2_status_t st = P2_OK;
+    if (codec == KvCodec::K8V4) {
+        p2_k8v4_block_t c_blk = blk.view_mut();
+        st = p2_k8v4_quantize(k_fp32, v_fp32, &c_blk);
+    } else if (codec == KvCodec::K8V4_FWHT_V) {
+        st = p2_k8_quantize(
+            k_fp32, n_vecs, head_dim, eff_g, blk.k_int8.data(), blk.k_scales_fp16.data());
+        if (st == P2_OK) {
+            st = p2_fwht_lut4_quantize(
+                v_fp32,
+                n_vecs,
+                head_dim,
+                PHOTON2_FWHT_DEFAULT_SEED,
+                blk.v_packed_int4.data(),
+                blk.v_scales_fp16.data());
+        }
+    } else if (codec == KvCodec::K4V4_FWHT_LUT) {
+        auto *k_u8 = reinterpret_cast<uint8_t *>(blk.k_int8.data());
+        st = p2_fwht_lut4_quantize(
+            k_fp32, n_vecs, head_dim, PHOTON2_FWHT_DEFAULT_SEED, k_u8, blk.k_scales_fp16.data());
+        if (st == P2_OK) {
+            st = p2_fwht_lut4_quantize(
+                v_fp32,
+                n_vecs,
+                head_dim,
+                PHOTON2_FWHT_DEFAULT_SEED,
+                blk.v_packed_int4.data(),
+                blk.v_scales_fp16.data());
+        }
+    } else if (codec == KvCodec::K4V4_KVLINC) {
+        auto *k_u8 = reinterpret_cast<uint8_t *>(blk.k_int8.data());
+        st = p2_k4_per_channel_quantize(
+            k_fp32, n_heads_kv, n_tokens, head_dim, k_u8, blk.k_scales_fp16.data());
+        if (st == P2_OK) {
+            st = p2_fwht_lut4_quantize(
+                v_fp32,
+                n_vecs,
+                head_dim,
+                PHOTON2_FWHT_DEFAULT_SEED,
+                blk.v_packed_int4.data(),
+                blk.v_scales_fp16.data());
+        }
+    } else {
+        return P2_ERR_INVALID_ARG;
+    }
+
+    if (st != P2_OK) {
+        return st;
+    }
+    *out_block = std::move(blk);
+    return P2_OK;
+}
+
+p2_status_t dequantize_layer_block(
+    const K8V4LayerBlock &block,
+    float *out_k_fp32,
+    float *out_v_fp32
+) {
+    if (!out_k_fp32 || !out_v_fp32) {
+        return P2_ERR_INVALID_ARG;
+    }
+    size_t k_bytes = 0u, k_s_count = 0u, v_bytes = 0u, v_s_count = 0u;
+    if (!pk8v4_layer_layout(
+            block.codec,
+            block.n_heads_kv,
+            block.n_tokens,
+            block.head_dim,
+            block.group_size,
+            &k_bytes,
+            &k_s_count,
+            &v_bytes,
+            &v_s_count)) {
+        return P2_ERR_ALIGNMENT;
+    }
+    if (block.k_int8.size() != k_bytes || block.k_scales_fp16.size() != k_s_count ||
+        block.v_packed_int4.size() != v_bytes || block.v_scales_fp16.size() != v_s_count) {
+        return P2_ERR_INTEGRITY;
+    }
+
+    const size_t n_vecs = static_cast<size_t>(block.n_heads_kv) * static_cast<size_t>(block.n_tokens);
+    if (block.codec == KvCodec::K8V4) {
+        const p2_k8v4_block_t c_view = block.view();
+        return p2_k8v4_dequantize(&c_view, out_k_fp32, out_v_fp32);
+    }
+    if (block.codec == KvCodec::K8V4_FWHT_V) {
+        const p2_status_t ks = p2_k8_dequantize(
+            block.k_int8.data(),
+            block.k_scales_fp16.data(),
+            n_vecs,
+            block.head_dim,
+            block.group_size,
+            out_k_fp32);
+        if (ks != P2_OK) return ks;
+        return p2_fwht_lut4_dequantize(
+            block.v_packed_int4.data(),
+            block.v_scales_fp16.data(),
+            n_vecs,
+            block.head_dim,
+            PHOTON2_FWHT_DEFAULT_SEED,
+            out_v_fp32);
+    }
+    if (block.codec == KvCodec::K4V4_FWHT_LUT) {
+        const auto *k_u8 = reinterpret_cast<const uint8_t *>(block.k_int8.data());
+        const p2_status_t ks = p2_fwht_lut4_dequantize(
+            k_u8,
+            block.k_scales_fp16.data(),
+            n_vecs,
+            block.head_dim,
+            PHOTON2_FWHT_DEFAULT_SEED,
+            out_k_fp32);
+        if (ks != P2_OK) return ks;
+        return p2_fwht_lut4_dequantize(
+            block.v_packed_int4.data(),
+            block.v_scales_fp16.data(),
+            n_vecs,
+            block.head_dim,
+            PHOTON2_FWHT_DEFAULT_SEED,
+            out_v_fp32);
+    }
+    if (block.codec == KvCodec::K4V4_KVLINC) {
+        const auto *k_u8 = reinterpret_cast<const uint8_t *>(block.k_int8.data());
+        const p2_status_t ks = p2_k4_per_channel_dequantize(
+            k_u8,
+            block.k_scales_fp16.data(),
+            block.n_heads_kv,
+            block.n_tokens,
+            block.head_dim,
+            out_k_fp32);
+        if (ks != P2_OK) return ks;
+        return p2_fwht_lut4_dequantize(
+            block.v_packed_int4.data(),
+            block.v_scales_fp16.data(),
+            n_vecs,
+            block.head_dim,
+            PHOTON2_FWHT_DEFAULT_SEED,
+            out_v_fp32);
+    }
+    return P2_ERR_INVALID_ARG;
+}
 
 p2_status_t save_pk8v4_file(
     const std::string &path,
@@ -1262,31 +1485,33 @@ p2_status_t save_pk8v4_file(
         return P2_ERR_INVALID_ARG;
     }
     const K8V4LayerBlock &ref = layers[0];
-    if (ref.n_heads_kv == 0u || ref.n_tokens == 0u || ref.head_dim == 0u ||
-        (ref.head_dim % 2u) != 0u || ref.group_size == 0u ||
-        (ref.head_dim % ref.group_size) != 0u) {
+    size_t expected_k_bytes = 0u, expected_k_scales = 0u, expected_v_bytes = 0u, expected_v_scales = 0u;
+    if (!pk8v4_layer_layout(
+            ref.codec,
+            ref.n_heads_kv,
+            ref.n_tokens,
+            ref.head_dim,
+            ref.group_size,
+            &expected_k_bytes,
+            &expected_k_scales,
+            &expected_v_bytes,
+            &expected_v_scales)) {
         return P2_ERR_ALIGNMENT;
     }
 
-    const size_t n_rows = static_cast<size_t>(ref.n_heads_kv) * static_cast<size_t>(ref.n_tokens);
-    const size_t n_groups = ref.head_dim / ref.group_size;
-    const size_t half_d = ref.head_dim / 2u;
-    const size_t expected_k_bytes = n_rows * ref.head_dim;
-    const size_t expected_s_count = n_rows * n_groups;
-    const size_t expected_v_bytes = n_rows * half_d;
-
     std::vector<uint8_t> payload;
     payload.reserve(layers.size() *
-                    (expected_k_bytes + expected_v_bytes + 2u * expected_s_count * 2u));
+                    (expected_k_bytes + expected_v_bytes +
+                     (expected_k_scales + expected_v_scales) * 2u));
 
     for (const K8V4LayerBlock &blk : layers) {
         if (blk.n_heads_kv != ref.n_heads_kv || blk.n_tokens != ref.n_tokens ||
             blk.head_dim != ref.head_dim || blk.group_size != ref.group_size ||
-            blk.rope_layout != ref.rope_layout ||
+            blk.rope_layout != ref.rope_layout || blk.codec != ref.codec ||
             blk.k_int8.size() != expected_k_bytes ||
-            blk.k_scales_fp16.size() != expected_s_count ||
+            blk.k_scales_fp16.size() != expected_k_scales ||
             blk.v_packed_int4.size() != expected_v_bytes ||
-            blk.v_scales_fp16.size() != expected_s_count) {
+            blk.v_scales_fp16.size() != expected_v_scales) {
             return P2_ERR_INVALID_ARG;
         }
         const auto *k_raw = reinterpret_cast<const uint8_t *>(blk.k_int8.data());
@@ -1300,7 +1525,7 @@ p2_status_t save_pk8v4_file(
         }
     }
 
-    uint32_t flags = 0u;
+    uint32_t flags = (static_cast<uint32_t>(ref.codec) << kPk8v4CodecShift) & kPk8v4CodecMask;
     uint8_t nonce[12] = {};
     uint64_t checksum64 = 0u;
     if (encryption_key_32 != nullptr) {
@@ -1417,9 +1642,15 @@ p2_status_t load_pk8v4_file(
         return P2_ERR_INTEGRITY;
     }
 
-    if (n_layers == 0u || n_heads_kv == 0u || n_tokens == 0u || head_dim == 0u ||
-        (head_dim % 2u) != 0u || group_size == 0u || (head_dim % group_size) != 0u ||
+    const uint32_t codec_raw = (flags & kPk8v4CodecMask) >> kPk8v4CodecShift;
+    if (n_layers == 0u || codec_raw > static_cast<uint32_t>(KvCodec::K4V4_KVLINC) ||
         rope_raw > static_cast<uint32_t>(P2_ROPE_NONE)) {
+        return P2_ERR_INTEGRITY;
+    }
+    const KvCodec codec = static_cast<KvCodec>(codec_raw);
+    size_t k_bytes = 0u, k_s_count = 0u, v_bytes = 0u, v_s_count = 0u;
+    if (!pk8v4_layer_layout(
+            codec, n_heads_kv, n_tokens, head_dim, group_size, &k_bytes, &k_s_count, &v_bytes, &v_s_count)) {
         return P2_ERR_INTEGRITY;
     }
 
@@ -1452,13 +1683,7 @@ p2_status_t load_pk8v4_file(
         }
     }
 
-    const size_t n_rows = static_cast<size_t>(n_heads_kv) * static_cast<size_t>(n_tokens);
-    const size_t n_groups = head_dim / group_size;
-    const size_t half_d = head_dim / 2u;
-    const size_t k_bytes = n_rows * head_dim;
-    const size_t s_count = n_rows * n_groups;
-    const size_t v_bytes = n_rows * half_d;
-    const size_t per_layer_bytes = k_bytes + v_bytes + 2u * s_count * 2u;
+    const size_t per_layer_bytes = k_bytes + v_bytes + (k_s_count + v_s_count) * 2u;
     if (payload.size() != static_cast<size_t>(n_layers) * per_layer_bytes) {
         return P2_ERR_INTEGRITY;
     }
@@ -1472,13 +1697,14 @@ p2_status_t load_pk8v4_file(
         blk.head_dim = head_dim;
         blk.group_size = group_size;
         blk.rope_layout = static_cast<p2_rope_layout_t>(rope_raw);
+        blk.codec = codec;
 
         blk.k_int8.resize(k_bytes);
         std::memcpy(blk.k_int8.data(), payload.data() + p, k_bytes);
         p += k_bytes;
 
-        blk.k_scales_fp16.resize(s_count);
-        for (size_t j = 0; j < s_count; ++j) {
+        blk.k_scales_fp16.resize(k_s_count);
+        for (size_t j = 0; j < k_s_count; ++j) {
             if (!read_u16_le(payload.data(), payload.size(), p, &blk.k_scales_fp16[j])) {
                 return P2_ERR_INTEGRITY;
             }
@@ -1488,8 +1714,8 @@ p2_status_t load_pk8v4_file(
         std::memcpy(blk.v_packed_int4.data(), payload.data() + p, v_bytes);
         p += v_bytes;
 
-        blk.v_scales_fp16.resize(s_count);
-        for (size_t j = 0; j < s_count; ++j) {
+        blk.v_scales_fp16.resize(v_s_count);
+        for (size_t j = 0; j < v_s_count; ++j) {
             if (!read_u16_le(payload.data(), payload.size(), p, &blk.v_scales_fp16[j])) {
                 return P2_ERR_INTEGRITY;
             }
@@ -1756,7 +1982,11 @@ uint32_t scratchpad_promoted_block_count(const p2_scratchpad_t *scratchpad) noex
 
 /* ---------- `photon2::GgmlKvBridge` Implementation ---------- */
 
-GgmlKvBridge::GgmlKvBridge(const p2_cache_config_t &cfg, const GgmlModelShape &shape)
+GgmlKvBridge::GgmlKvBridge(
+    const p2_cache_config_t &cfg,
+    const GgmlModelShape &shape,
+    KvCodec kv_codec
+)
     : cfg_(cfg), shape_(shape) {
     if (cfg.ssd_cache_dir && cfg.ssd_cache_dir[0] != '\0') {
         ssd_dir_storage_ = cfg.ssd_cache_dir;
@@ -1783,10 +2013,23 @@ GgmlKvBridge::GgmlKvBridge(const p2_cache_config_t &cfg, const GgmlModelShape &s
         {
             std::lock_guard<std::mutex> lock(opened->mu);
             opened->shape = shape_;
+            opened->kv_codec = kv_codec;
             cfg_ = opened->cfg;
         }
         cache_ = opened;
     }
+}
+
+KvCodec GgmlKvBridge::kv_codec() const noexcept {
+    if (!cache_) return KvCodec::K8V4;
+    std::lock_guard<std::mutex> lock(cache_->mu);
+    return cache_->kv_codec;
+}
+
+void GgmlKvBridge::set_kv_codec(KvCodec codec) {
+    if (!cache_) return;
+    std::lock_guard<std::mutex> lock(cache_->mu);
+    cache_->kv_codec = codec;
 }
 
 GgmlKvBridge::~GgmlKvBridge() {
@@ -1930,8 +2173,6 @@ p2_status_t GgmlKvBridge::commit_prefix(
     const uint32_t h_kv = cache_->shape.n_heads_kv;
     const uint32_t d = cache_->shape.head_dim;
     const uint32_t group_sz = effective_group_size(d, cache_->cfg.k8v4_group_size);
-    const uint32_t n_groups = d / group_sz;
-    const uint32_t half_d = d / 2u;
     const double ts = now_epoch_seconds();
 
     auto &ns_roots = cache_->roots[namespace_hash];
@@ -2021,22 +2262,17 @@ p2_status_t GgmlKvBridge::commit_prefix(
             }
             summary_vram_bytes += static_cast<uint64_t>(h_kv) * d * 2u * 2u + 16u;
 
-            /* Tier 2 asymmetric k8v4 quantization (keeps Pre-RoPE unrotated for reuse!) */
-            K8V4LayerBlock &qblk = quantized_layers[l];
-            qblk.n_heads_kv = h_kv;
-            qblk.n_tokens = block_size;
-            qblk.head_dim = d;
-            qblk.group_size = group_sz;
-            qblk.rope_layout = cache_->cfg.rope_layout;
-            const size_t n_rows = static_cast<size_t>(h_kv) * block_size;
-            qblk.k_int8.resize(n_rows * d);
-            qblk.k_scales_fp16.resize(n_rows * n_groups);
-            qblk.v_packed_int4.resize(n_rows * half_d);
-            qblk.v_scales_fp16.resize(n_rows * n_groups);
-
-            p2_k8v4_block_t c_blk = qblk.view_mut();
-            const p2_status_t q_st = p2_k8v4_quantize(
-                stg.k_fp32.data(), stg.v_fp32.data(), &c_blk);
+            /* Tier 2 quantized KV cold backing (keeps Pre-RoPE unrotated for reuse!) */
+            const p2_status_t q_st = quantize_layer_block(
+                stg.k_fp32.data(),
+                stg.v_fp32.data(),
+                h_kv,
+                block_size,
+                d,
+                group_sz,
+                cache_->cfg.rope_layout,
+                cache_->kv_codec,
+                &quantized_layers[l]);
             if (q_st != P2_OK) {
                 return q_st;
             }
@@ -2358,9 +2594,8 @@ p2_status_t GgmlKvBridge::reuse_pre_rope_block(
     out_k_fp32->resize(elems);
     out_v_fp32->resize(elems);
 
-    const p2_k8v4_block_t c_view = qblk.view();
     const p2_status_t dq_st =
-        p2_k8v4_dequantize(&c_view, out_k_fp32->data(), out_v_fp32->data());
+        dequantize_layer_block(qblk, out_k_fp32->data(), out_v_fp32->data());
     if (dq_st != P2_OK) {
         return dq_st;
     }

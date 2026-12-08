@@ -699,6 +699,168 @@ bool test_concurrent_scratchpad_fork_promote_release() {
     return true;
 }
 
+bool test_v2_kv_codecs_fwht_and_kvlinc_pk8v4_roundtrip() {
+    TempDirGuard tmp("codec_v2");
+    const std::array<uint8_t, 32> enc_key = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10,
+        0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+        0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F, 0x1E};
+
+    photon2::GgmlModelShape shape{};
+    shape.n_layers = 2u;
+    shape.n_heads_kv = 4u;
+    shape.head_dim = 128u;
+    shape.rope_theta = 10000.0f;
+
+    const uint32_t T = 64u;
+    const size_t elems = static_cast<size_t>(shape.n_heads_kv) * T * shape.head_dim;
+
+    /* Synthetic K with persistent DC-shifted outlier channels + heavy-tailed V outliers */
+    std::mt19937 rng(20261208u);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::vector<std::vector<float>> k_orig(shape.n_layers, std::vector<float>(elems));
+    std::vector<std::vector<float>> v_orig(shape.n_layers, std::vector<float>(elems));
+    for (uint32_t l = 0; l < shape.n_layers; ++l) {
+        for (uint32_t h = 0; h < shape.n_heads_kv; ++h) {
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t d = 0; d < shape.head_dim; ++d) {
+                    const size_t idx = (static_cast<size_t>(h) * T + t) * shape.head_dim + d;
+                    float kv = norm(rng);
+                    if (d == 5u) kv = -14.0f + 0.35f * norm(rng);
+                    if (d == 73u) kv = 17.5f + 0.40f * norm(rng);
+                    float vv = norm(rng);
+                    if (d == 11u) vv += ((t & 1u) ? 14.0f : -14.0f);
+                    if (d == 99u) vv += ((t & 2u) ? -12.0f : 12.0f);
+                    k_orig[l][idx] = kv;
+                    v_orig[l][idx] = vv;
+                }
+            }
+        }
+    }
+
+    auto calc_mse = [](const std::vector<float> &a, const std::vector<float> &b) -> double {
+        double acc = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            acc += diff * diff;
+        }
+        return acc / static_cast<double>(a.size());
+    };
+
+    const std::vector<int32_t> tokens(128u, 42);
+    const photon2::Hash128 ns = photon2::make_namespace_hash("codec-v2-model", "test");
+
+    uint64_t ssd_bytes[4] = {};
+    double k_mse[4] = {};
+    double v_mse[4] = {};
+    double k_cos[4] = {};
+    double v_cos[4] = {};
+
+    const photon2::KvCodec codecs[4] = {
+        photon2::KvCodec::K8V4,
+        photon2::KvCodec::K8V4_FWHT_V,
+        photon2::KvCodec::K4V4_FWHT_LUT,
+        photon2::KvCodec::K4V4_KVLINC,
+    };
+
+    for (int ci = 0; ci < 4; ++ci) {
+        const std::string sub = (tmp.path / ("c_" + std::to_string(ci))).string();
+        std::filesystem::create_directories(sub);
+
+        p2_cache_config_t cfg = photon2::default_cache_config();
+        cfg.min_prefix_tokens = 64u;
+        cfg.trailing_window = 64u;
+        cfg.leaf_block_tokens = T;
+        cfg.super_block_tokens = 128u;
+        cfg.k8v4_group_size = 32u;
+        cfg.rope_layout = P2_ROPE_PRE;
+        cfg.enable_ssd_encryption = 1u;
+        cfg.ssd_cache_dir = sub.c_str();
+        cfg.encryption_key = enc_key.data();
+
+        photon2::GgmlKvBridge bridge(cfg, shape, codecs[ci]);
+        CHECK_TRUE(bridge.is_open(), "bridge must open for v2 codec");
+        CHECK_TRUE(bridge.kv_codec() == codecs[ci], "kv_codec getter mismatch");
+
+        for (uint32_t l = 0; l < shape.n_layers; ++l) {
+            CHECK_TRUE(bridge.capture_ggml_block(l, 0u, k_orig[l].data(), v_orig[l].data(), T) == P2_OK,
+                       "capture block 0 failed");
+            CHECK_TRUE(bridge.capture_ggml_block(l, 1u, k_orig[l].data(), v_orig[l].data(), T) == P2_OK,
+                       "capture block 1 failed");
+        }
+        CHECK_TRUE(bridge.commit_prefix(ns, tokens) == P2_OK, "commit_prefix failed for v2 codec");
+        ssd_bytes[ci] = bridge.stats().ssd_used_bytes;
+
+        /* Pre-RoPE order-independent reload at offset 1024 */
+        std::vector<float> k_rec;
+        std::vector<float> v_rec;
+        CHECK_TRUE(
+            bridge.reuse_pre_rope_block(0u, tokens.data(), T, 1024u, &k_rec, &v_rec) == P2_OK,
+            "reuse_pre_rope_block failed for v2 codec");
+
+        std::vector<float> k_ref = k_orig[0];
+        CHECK_TRUE(
+            p2_apply_rope_inplace(
+                k_ref.data(), shape.n_heads_kv, T, shape.head_dim, 1024, shape.rope_theta) == P2_OK,
+            "reference RoPE failed");
+
+        k_mse[ci] = calc_mse(k_ref, k_rec);
+        v_mse[ci] = calc_mse(v_orig[0], v_rec);
+        k_cos[ci] = cosine_similarity(k_ref, k_rec);
+        v_cos[ci] = cosine_similarity(v_orig[0], v_rec);
+        CHECK_TRUE(k_cos[ci] > 0.992, "restored K cosine too low");
+        CHECK_TRUE(v_cos[ci] > (ci == 0 ? 0.980 : 0.994), "restored V cosine too low");
+    }
+
+    /* Verify exact v2 compression & accuracy invariants */
+    CHECK_TRUE(ssd_bytes[1] < ssd_bytes[0], "K8V4_FWHT_V must be smaller on disk than K8V4");
+    CHECK_TRUE(ssd_bytes[3] < (ssd_bytes[0] * 70u) / 100u,
+               "K4V4_KVLINC must save >30% SSD bytes vs K8V4");
+    CHECK_TRUE(v_mse[1] < v_mse[0] * 0.65,
+               "K8V4_FWHT_V must crush heavy-tailed V MSE vs uniform K8V4");
+    CHECK_TRUE(k_mse[3] < k_mse[2] * 0.20 && k_cos[3] > 0.999,
+               "K4V4_KVLINC must crush DC-shifted outlier K MSE vs Hadamard-K K4V4_FWHT_LUT");
+
+    /* Verify encrypted v2 .pk8v4 tamper rejection */
+    std::vector<photon2::K8V4LayerBlock> layers(1);
+    CHECK_TRUE(
+        photon2::quantize_layer_block(
+            k_orig[0].data(),
+            v_orig[0].data(),
+            shape.n_heads_kv,
+            T,
+            shape.head_dim,
+            32u,
+            P2_ROPE_POST,
+            photon2::KvCodec::K4V4_KVLINC,
+            &layers[0]) == P2_OK,
+        "quantize_layer_block(K4V4_KVLINC) failed");
+    const std::string tpath = (tmp.path / "tamper_v2.pk8v4").string();
+    CHECK_TRUE(photon2::save_pk8v4_file(tpath, layers, enc_key.data()) == P2_OK,
+               "save_pk8v4_file v2 failed");
+    {
+        std::fstream fs(tpath, std::ios::in | std::ios::out | std::ios::binary);
+        fs.seekg(-1, std::ios::end);
+        char b = 0;
+        fs.get(b);
+        fs.seekp(-1, std::ios::end);
+        b ^= 0x55;
+        fs.put(b);
+    }
+    std::vector<photon2::K8V4LayerBlock> bad_out;
+    CHECK_TRUE(
+        photon2::load_pk8v4_file(tpath, &bad_out, enc_key.data()) == P2_ERR_INTEGRITY,
+        "tampered v2 .pk8v4 file must be rejected");
+
+    std::cout << "[PASS] Test 6: C++17 Tier 2 v2 codecs (K8V4_FWHT_V V_MSE "
+              << std::fixed << std::setprecision(4) << v_mse[0] << "->" << v_mse[1]
+              << ", K4V4_KVLINC K_cos=" << std::setprecision(5) << k_cos[3]
+              << ", SSD=" << ssd_bytes[3] << "B vs K8V4=" << ssd_bytes[0]
+              << "B, Pre-RoPE + tamper-checked)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -709,11 +871,12 @@ int main() {
     if (!test_pre_rope_order_independent_reuse()) ok = false;
     if (!test_semigroup_zero_breaker_and_inclusion_exclusion()) ok = false;
     if (!test_concurrent_scratchpad_fork_promote_release()) ok = false;
+    if (!test_v2_kv_codecs_fwht_and_kvlinc_pk8v4_roundtrip()) ok = false;
 
     if (!ok || g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
         return 1;
     }
-    std::cout << "ALL 5 C++17 GGML ADAPTER TEST SUITES PASSED (0 warnings, 0 failures).\n";
+    std::cout << "ALL 6 C++17 GGML ADAPTER TEST SUITES PASSED (0 warnings, 0 failures).\n";
     return 0;
 }

@@ -43,6 +43,14 @@ enum class GgmlKvDtype : uint8_t {
     F16 = 1,
 };
 
+/** Tier 2 KV quantization codec (backed by C11 ABI v1.1 kernels). */
+enum class KvCodec : uint8_t {
+    K8V4 = 0,          /* Per-group INT8 K + per-group packed INT4 V (2.46x vs BF16) */
+    K8V4_FWHT_V = 1,   /* Per-group INT8 K + Signed-FWHT 4-bit Lloyd-Max LUT V (2.54x) */
+    K4V4_FWHT_LUT = 2, /* Signed-FWHT 4-bit Lloyd-Max LUT K & V (3.88x) */
+    K4V4_KVLINC = 3,   /* Per-channel asymmetric 4-bit K (no Hadamard) + FWHT-LUT V (3.71x+) */
+};
+
 /** 128-bit digest used for namespace hashes, rolling prefix hashes, and content hashes. */
 using Hash128 = std::array<uint8_t, 16>;
 
@@ -54,18 +62,22 @@ struct GgmlModelShape {
     float rope_theta = 10000.0f;
 };
 
-/** Owned quantized k8v4 payload for one transformer layer of one leaf block. */
+/** Owned quantized Tier 2 KV payload for one transformer layer of one leaf block. */
 struct K8V4LayerBlock {
     uint32_t n_heads_kv = 0;
     uint32_t n_tokens = 0;
     uint32_t head_dim = 0;
     uint32_t group_size = 32;
     p2_rope_layout_t rope_layout = P2_ROPE_POST;
+    KvCodec codec = KvCodec::K8V4;
 
-    std::vector<int8_t> k_int8;           /* [n_heads_kv, n_tokens, head_dim] */
-    std::vector<uint16_t> k_scales_fp16;  /* [n_heads_kv, n_tokens, head_dim / group_size] */
+    /* For K8V4*: INT8 [n_heads_kv, n_tokens, head_dim]; for K4V4*: packed u4 [..., head_dim / 2] */
+    std::vector<int8_t> k_int8;
+    /* K8V4*: [n_rows, n_groups]; K4V4_FWHT_LUT: [n_rows]; K4V4_KVLINC: [n_heads_kv, 2, head_dim] */
+    std::vector<uint16_t> k_scales_fp16;
     std::vector<uint8_t> v_packed_int4;   /* [n_heads_kv, n_tokens, head_dim / 2] */
-    std::vector<uint16_t> v_scales_fp16;  /* [n_heads_kv, n_tokens, head_dim / group_size] */
+    /* K8V4: [n_rows, n_groups]; FWHT-LUT V codecs: [n_rows] */
+    std::vector<uint16_t> v_scales_fp16;
 
     p2_k8v4_block_t view_mut() noexcept;
     p2_k8v4_block_t view() const noexcept;
@@ -191,7 +203,25 @@ p2_status_t audit_zero_breaker(
     uint64_t *out_total_checks
 );
 
-/* ---------- Binary `.pk8v4` Persistence Helpers ---------- */
+/* ---------- Tier 2 Codec & Binary `.pk8v4` Persistence Helpers ---------- */
+
+p2_status_t quantize_layer_block(
+    const float *k_fp32,
+    const float *v_fp32,
+    uint32_t n_heads_kv,
+    uint32_t n_tokens,
+    uint32_t head_dim,
+    uint32_t group_size,
+    p2_rope_layout_t rope_layout,
+    KvCodec codec,
+    K8V4LayerBlock *out_block
+);
+
+p2_status_t dequantize_layer_block(
+    const K8V4LayerBlock &block,
+    float *out_k_fp32,
+    float *out_v_fp32
+);
 
 p2_status_t save_pk8v4_file(
     const std::string &path,
@@ -220,7 +250,11 @@ p2_status_t load_pk8v4_file(
  */
 class GgmlKvBridge {
 public:
-    GgmlKvBridge(const p2_cache_config_t &cfg, const GgmlModelShape &shape);
+    GgmlKvBridge(
+        const p2_cache_config_t &cfg,
+        const GgmlModelShape &shape,
+        KvCodec kv_codec = KvCodec::K8V4
+    );
     ~GgmlKvBridge();
 
     GgmlKvBridge(const GgmlKvBridge &) = delete;
@@ -233,6 +267,8 @@ public:
     const p2_cache_t *raw_cache() const noexcept { return cache_; }
     const GgmlModelShape &shape() const noexcept { return shape_; }
     const p2_cache_config_t &config() const noexcept { return cfg_; }
+    KvCodec kv_codec() const noexcept;
+    void set_kv_codec(KvCodec codec);
 
     /**
      * Capture one left-aligned KV leaf block from a GGML tensor buffer.

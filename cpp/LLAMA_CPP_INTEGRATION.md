@@ -6,12 +6,12 @@ This directory provides a **zero-dependency C11 + C++17** upstream integration l
 
 | File | Role |
 | :--- | :--- |
-| `photon2_ggml_adapter.hpp` / `.cpp` | Full thread-safe C ABI lifecycle (`p2_cache_open`, `p2_radix_match`, `p2_scratchpad_fork`, `p2_scratchpad_promote_k8v4`, `p2_scratchpad_release`) + `photon2::GgmlKvBridge` (including `fork_and_restore_tiered`) + Tier 2 NVMe `.pk8v4` persistence. |
+| `photon2_ggml_adapter.hpp` / `.cpp` | Full thread-safe C ABI lifecycle (`p2_cache_open`, `p2_radix_match`, `p2_scratchpad_fork`, `p2_scratchpad_promote_k8v4`, `p2_scratchpad_release`) + `photon2::GgmlKvBridge` (including `fork_and_restore_tiered` & ABI v1.1 `KvCodec` selection: `K8V4`, `K8V4_FWHT_V`, `K4V4_KVLINC`, `K4V4_FWHT_LUT`) + Tier 2 NVMe `.pk8v4` persistence. |
 | `llama_photon2_hook.hpp` / `.cpp` | High-level `photon2::LlamaPhoton2Hook`: stride-aware (`nb[0..3]`) GGML F16/F32 K/V capture & write-back (row-major K/V + transposed V), `apply_kq_mask_log_mass_bias`, zero-Python C++17 4-stage `ByteEngramScorer` over `p2_hash_bytes_64`, Block 0 sink pinning + right-neighbor guard, and `critical_layers` tiering. |
 | `patches/llama_cpp_photon2.patch` | Unified diff wiring `LLAMA_PHOTON2` into upstream `llama.cpp` (`CMakeLists.txt`, `src/CMakeLists.txt`, `src/llama-kv-cache.h/.cpp`, `src/llama-context.h/.cpp`). |
 | `scripts/apply_to_llama_cpp.sh` | One-command helper to symlink/copy `photon2` into `<llama.cpp>/third_party/photon2` and apply (or `--check` / `--reverse`) the patch. |
 | `CMakeLists.txt` | Builds static & shared `libphoton2_ggml` (`photon2::ggml`) + CTest targets `test_ggml_adapter` and `test_llama_hook`. |
-| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (9 test suites total). |
+| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (11 test suites total, verified under ASan/UBSan & TSan). |
 
 ## Architecture Overview
 
@@ -79,6 +79,7 @@ hcfg.cache_cfg.super_block_tokens = 512;
 hcfg.cache_cfg.trailing_window    = 2050;
 hcfg.cache_cfg.min_prefix_tokens  = 4096;
 hcfg.cache_cfg.ssd_cache_dir      = "/var/cache/photon2";
+hcfg.kv_codec                     = photon2::KvCodec::K8V4_FWHT_V; // Or KvCodec::K4V4_KVLINC (-33.6% SSD)
 hcfg.retrieval.top_k              = 4;
 hcfg.retrieval.pin_sink_block     = true;
 hcfg.retrieval.expand_right_neighbor = true;

@@ -120,6 +120,15 @@ Measured on unmodified frozen weights via Google Colab CUDA (`PyTorch 2.14.1+cu1
 
 At **`32K`** on a free 15 GB Tesla T4, streaming KVA 75% commits all `32,453` tokens in `O(chunk_size)` host RAM using **4.0× less cold VRAM** than Full-KV, and **Layer-Selective Warm Fork-on-Query (`25%` critical layers, `KV -52%`)** runs **`56.4×` faster than Full-KV** (`16,087 → 285 ms`), **`12.4×` faster than uniform `fork_k8`** (`3,533 → 285 ms`), uses **`80.3×` less dynamic VRAM** (`+25.7 MB` vs `+2,062.8 MB`), recovers **`5/5` exact needles**, and cuts KL **`2.8×`** vs uniform (`1.76 → 0.62`). Reproduce with [`scripts/run_colab_msa2_32k_eval.py`](scripts/run_colab_msa2_32k_eval.py).
 
+- **CUDA Tier 2 KV Codec A/B on Tesla T4 ([`scripts/run_colab_kv_codec_32k_eval.py`](scripts/run_colab_kv_codec_32k_eval.py), `block_size=64`, native C11 ABI v1.1, `0` Zero-Breaker violations, SHA-256 bit-identical weights):**
+  - **`Qwen/Qwen3-1.7B`** *(28L QK-Norm, `D=128`, post-`</think>` answer tokens, Layer-Tiered `fork_k8`)*:
+    - **`k8v4_fwht_v`** (`66.28 MB` vs `68.25 MB` `k8v4`) cut `V_MSE` **14.5%** (`0.6894 → 0.5892`) and slashed Tiered `fork_k8` AnsKL **23.5%** (`0.00659 → 0.00504`, `3/3` needles, `1.00` Top-1).
+    - **`k4v4_kvlinc`** (`45.28 MB`, **`-33.7%` SSD vs `k8v4`**, `3.71×` vs BF16) beat Hadamard-K `k4v4_fwht_lut` by **`10.8×` lower `K_MSE`** (`0.02284` vs `0.24750`), **`56.5×` lower `AllKL`** (`0.00034` vs `0.01922`, matching 8-bit `k8v4`'s `0.00024`), and **`2.8×` faster C11 decode** (`19.5 ms` vs `53.7 ms`), with `3/3` needles and `1.00` Top-1.
+  - **`Qwen/Qwen2.5-1.5B-Instruct` at `32K` (`32,453` tok, 5 needles, KVA 75% → Warm Tiered `fork_k8`):**
+    - `k8v4`: `363.32 MB` SSD, `13.98 MB` Tier 0 VRAM, `5/5` needles, `Top1=True`, `KL=0.731`.
+    - `k8v4_fwht_v`: `352.85 MB` SSD, `13.98 MB` Tier 0 VRAM, `5/5` needles, `Top1=True`, `Cos=0.8605`.
+    - **`k4v4_kvlinc`**: **`241.06 MB` SSD (`-33.7%` / `-122.3 MB` vs `k8v4`)**, `13.98 MB` Tier 0 VRAM (**`148×` smaller than Full-KV's `+2,070.5 MB`**), **`5/5` exact needles**, `0` `hit_max_tokens`, `Top1=True`, `KL=0.7993`, fastest cold (`25.5 s`, `+527.5 MB`) and warm (`1,935 ms`, `+47.8 MB`, `KV -52.5%`) passes of all 3 codecs.
+
 ### 3. Local Proxy Path (`mlx_lm.server` → `OpenAICompatLocalBackend`)
 
 Fronting `mlx-community/Qwen2.5-Coder-3B-Instruct-4bit` on Apple M1 Metal via [`scripts/eval_mlx_proxy.py`](scripts/eval_mlx_proxy.py):
@@ -146,7 +155,7 @@ Using the same append-only 4-zone prefix layout across local and cloud turns (`p
 | [`SPEC.md`](SPEC.md) | Formal IPC-PHOTON v1 open specification |
 | [`include/photon2_cache_abi.h`](include/photon2_cache_abi.h) | Portable C11 ABI for `llama.cpp` / GGML / Rust backends |
 | [`csrc/photon2_core.c`](csrc/photon2_core.c) | Zero-dependency C11 kernels (`k8v4`, Signed-FWHT + 4-bit Lloyd-Max LUT, per-channel 4-bit K, Pre-RoPE, Zero-Breaker Semigroup, 64-bit hash) |
-| [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML hook, Zero-Python Byte-Engram scorer, upstream patch & apply script, and CTest suites |
+| [`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md) | Zero-dependency C++17 `llama.cpp` / GGML hook (`KvCodec`: `K8V4`, `K8V4_FWHT_V`, `K4V4_KVLINC`, `K4V4_FWHT_LUT`), Zero-Python Byte-Engram scorer, upstream patch & apply script, and 11 CTest suites |
 | [`src/photon2/recurrent.py`](src/photon2/recurrent.py) | Native Gated DeltaNet / `Qwen3_5GatedDeltaNet` hooks with seekable `(conv_state, recurrent_state)` NVMe milestones |
 | [`notebooks/photon2_colab_32k_eval.ipynb`](notebooks/photon2_colab_32k_eval.ipynb) | Turnkey Google Colab T4/L4/A100 notebook (`Gemma 3`, `SmolLM3`, `Qwen3`, `8K–128K` scaling) |
 | [`src/photon2/prefix_compiler.py`](src/photon2/prefix_compiler.py) | 4-Zone Prefix Compiler (`canonical` + `chatml`), Cache-Bust Auditor, Append-Only Ledger |

@@ -731,6 +731,258 @@ bool test_concurrent_multislot_hook_safety() {
     return true;
 }
 
+bool test_llama_hook_k4v4_kvlinc_ssd_savings_and_fidelity() {
+    TempDirGuard tmp("hook_kvlinc");
+    const uint32_t n_layers = 2u;
+    const uint32_t n_heads_kv = 4u;
+    const uint32_t head_dim = 128u;
+    const uint32_t block_size = 64u;
+    const uint32_t n_blocks = 4u;
+    const uint32_t n_tokens = n_blocks * block_size;
+    const uint32_t kv_size = 512u;
+
+    /* Verify default LlamaHookConfig uses verified K8V4_FWHT_V codec */
+    photon2::LlamaHookConfig default_cfg{};
+    CHECK_TRUE(default_cfg.kv_codec == photon2::KvCodec::K8V4_FWHT_V,
+               "LlamaHookConfig should default to verified K8V4_FWHT_V");
+
+    std::mt19937 rng(9911u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<int32_t> prompt_tokens(n_tokens + 64u);
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        prompt_tokens[i] = static_cast<int32_t>(500u + (i * 17u) % 4096u);
+    }
+    std::vector<std::string> block_texts = {
+        "System header and log preamble.",
+        "Routine node status telemetry batch alpha.",
+        "CRITICAL RECORD Geneva vault cipher is ORION882.",
+        "Routine node status telemetry batch omega.",
+    };
+
+    /* Build strided F16 K/V source tensors with persistent K DC outliers & 0xA5 padding canaries */
+    std::vector<PaddedGgmlBuffer> src_k;
+    std::vector<PaddedGgmlBuffer> src_v;
+    src_k.reserve(n_layers);
+    src_v.reserve(n_layers);
+    std::vector<std::vector<float>> orig_b2_k(n_layers);
+    std::vector<std::vector<float>> orig_b2_v(n_layers);
+
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        src_k.emplace_back(
+            photon2::GgmlKvDtype::F16,
+            static_cast<int64_t>(n_heads_kv) * head_dim,
+            kv_size,
+            1,
+            16u,
+            0u);
+        src_v.emplace_back(
+            photon2::GgmlKvDtype::F16,
+            static_cast<int64_t>(n_heads_kv) * head_dim,
+            kv_size,
+            1,
+            16u,
+            0u);
+
+        std::vector<float> k_all(static_cast<size_t>(n_heads_kv) * n_tokens * head_dim);
+        std::vector<float> v_all(static_cast<size_t>(n_heads_kv) * n_tokens * head_dim);
+        for (uint32_t h = 0; h < n_heads_kv; ++h) {
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                for (uint32_t d = 0; d < head_dim; ++d) {
+                    const size_t idx = (static_cast<size_t>(h) * n_tokens + t) * head_dim + d;
+                    float kv = dist(rng);
+                    if (d == 3u) kv = -12.0f + 0.3f * dist(rng);
+                    k_all[idx] = kv;
+                    v_all[idx] = dist(rng);
+                }
+            }
+        }
+        CHECK_TRUE(
+            photon2::ggml_write_kv_slots(
+                src_k[l].view,
+                n_heads_kv,
+                head_dim,
+                0u,
+                n_tokens,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                k_all.data()) == P2_OK,
+            "write src_k failed");
+        CHECK_TRUE(
+            photon2::ggml_write_kv_slots(
+                src_v[l].view,
+                n_heads_kv,
+                head_dim,
+                0u,
+                n_tokens,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                v_all.data()) == P2_OK,
+            "write src_v failed");
+        CHECK_TRUE(
+            photon2::ggml_extract_kv_block(
+                src_k[l].view,
+                n_heads_kv,
+                head_dim,
+                2u * block_size,
+                block_size,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                &orig_b2_k[l]) == P2_OK,
+            "extract ref block 2 K failed");
+        CHECK_TRUE(
+            photon2::ggml_extract_kv_block(
+                src_v[l].view,
+                n_heads_kv,
+                head_dim,
+                2u * block_size,
+                block_size,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                &orig_b2_v[l]) == P2_OK,
+            "extract ref block 2 V failed");
+    }
+
+    const photon2::Hash128 ns = photon2::make_namespace_hash("llama-hook-kvlinc", "v2");
+    auto run_codec = [&](photon2::KvCodec codec, const std::string &tag, double *out_kcos, double *out_vcos) -> uint64_t {
+        const std::string ssd = (tmp.path / tag).string();
+        std::filesystem::create_directories(ssd);
+        photon2::LlamaHookConfig hcfg{};
+        hcfg.cache_cfg = photon2::default_cache_config();
+        hcfg.cache_cfg.min_prefix_tokens = 128u;
+        hcfg.cache_cfg.trailing_window = 64u;
+        hcfg.cache_cfg.leaf_block_tokens = block_size;
+        hcfg.cache_cfg.super_block_tokens = 256u;
+        hcfg.cache_cfg.ssd_cache_dir = ssd.c_str();
+        hcfg.shape.n_layers = n_layers;
+        hcfg.shape.n_heads_kv = n_heads_kv;
+        hcfg.shape.head_dim = head_dim;
+        hcfg.kv_dtype = photon2::GgmlKvDtype::F16;
+        hcfg.kv_codec = codec;
+        hcfg.retrieval.top_k = 1u;
+        hcfg.retrieval.expand_right_neighbor = false;
+
+        photon2::LlamaPhoton2Hook hook(hcfg);
+        CHECK_TRUE(hook.is_ready(), "hook failed to open");
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                CHECK_TRUE(
+                    hook.capture_kv_cache_block(
+                        l, b, src_k[l].view, src_v[l].view, b * block_size, block_size, 0u) == P2_OK,
+                    "capture_kv_cache_block failed");
+            }
+        }
+        CHECK_TRUE(
+            hook.commit_evaluated_prefix(
+                ns, prompt_tokens.data(), n_tokens, &block_texts) == P2_OK,
+            "commit_evaluated_prefix failed");
+
+        std::vector<PaddedGgmlBuffer> dst_k;
+        std::vector<PaddedGgmlBuffer> dst_v;
+        dst_k.reserve(n_layers);
+        dst_v.reserve(n_layers);
+        std::vector<photon2::GgmlTensorView> kv_views_k(n_layers);
+        std::vector<photon2::GgmlTensorView> kv_views_v(n_layers);
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            dst_k.emplace_back(
+                photon2::GgmlKvDtype::F16,
+                static_cast<int64_t>(n_heads_kv) * head_dim,
+                kv_size,
+                1,
+                16u,
+                0u);
+            dst_v.emplace_back(
+                photon2::GgmlKvDtype::F16,
+                static_cast<int64_t>(n_heads_kv) * head_dim,
+                kv_size,
+                1,
+                16u,
+                0u);
+            kv_views_k[l] = dst_k[l].view;
+            kv_views_v[l] = dst_v[l].view;
+        }
+
+        photon2::SlotRestoreResult res{};
+        CHECK_TRUE(
+            hook.restore_prefix_for_slot(
+                7,
+                ns,
+                prompt_tokens.data(),
+                static_cast<uint32_t>(prompt_tokens.size()),
+                "What is the Geneva vault cipher ORION882?",
+                nullptr,
+                0u,
+                kv_views_k,
+                kv_views_v,
+                0u,
+                0u,
+                &res) == P2_OK,
+            "restore_prefix_for_slot failed");
+        CHECK_TRUE(res.hit, "expected radix prefix hit");
+
+        /* Locate block 2 among promoted blocks in layer 0 */
+        const auto &l0 = res.restored_ctx.layers[0];
+        uint32_t b2_slot = l0.n_background_slots;
+        bool found_b2 = false;
+        for (uint32_t pblk : l0.promoted_block_indices) {
+            if (pblk == 2u) {
+                found_b2 = true;
+                break;
+            }
+            b2_slot += block_size;
+        }
+        CHECK_TRUE(found_b2, "block 2 needle must be promoted");
+
+        std::vector<float> rec_k;
+        std::vector<float> rec_v;
+        CHECK_TRUE(
+            photon2::ggml_extract_kv_block(
+                dst_k[0].view,
+                n_heads_kv,
+                head_dim,
+                b2_slot,
+                block_size,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                &rec_k) == P2_OK,
+            "extract restored K failed");
+        CHECK_TRUE(
+            photon2::ggml_extract_kv_block(
+                dst_v[0].view,
+                n_heads_kv,
+                head_dim,
+                b2_slot,
+                block_size,
+                0u,
+                photon2::KvTensorLayout::LlamaRowMajor,
+                &rec_v) == P2_OK,
+            "extract restored V failed");
+
+        CHECK_TRUE(dst_k[0].verify_canary_intact() && dst_v[0].verify_canary_intact(),
+                   "0xA5 padding canaries clobbered");
+        *out_kcos = cosine_similarity(orig_b2_k[0], rec_k);
+        *out_vcos = cosine_similarity(orig_b2_v[0], rec_v);
+        hook.release_slot(7);
+        return hook.cache_stats().ssd_used_bytes;
+    };
+
+    double kcos_base = 0.0, vcos_base = 0.0;
+    double kcos_kvlinc = 0.0, vcos_kvlinc = 0.0;
+    const uint64_t bytes_base = run_codec(photon2::KvCodec::K8V4, "k8v4", &kcos_base, &vcos_base);
+    const uint64_t bytes_kvlinc =
+        run_codec(photon2::KvCodec::K4V4_KVLINC, "kvlinc", &kcos_kvlinc, &vcos_kvlinc);
+
+    const double pct_saved = 100.0 * (1.0 - static_cast<double>(bytes_kvlinc) / static_cast<double>(bytes_base));
+    CHECK_TRUE(pct_saved > 30.0, "K4V4_KVLINC must cut llama.cpp SSD bytes by >30% vs K8V4");
+    CHECK_TRUE(kcos_kvlinc > 0.996, "K4V4_KVLINC restored K_cos must exceed 0.996");
+    CHECK_TRUE(vcos_kvlinc > 0.994, "K4V4_KVLINC restored V_cos must exceed 0.994");
+
+    std::cout << "[PASS] Test 5: llama.cpp hook K4V4_KVLINC SSD compression & strided F16 fidelity "
+              << "(SSD -" << std::fixed << std::setprecision(1) << pct_saved << "%, K_cos="
+              << std::setprecision(5) << kcos_kvlinc << ", V_cos=" << vcos_kvlinc
+              << ", default=K8V4_FWHT_V, canaries intact)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -740,11 +992,12 @@ int main() {
     if (!test_zero_python_byte_engram_scorer()) ok = false;
     if (!test_layer_selective_tiering_and_kq_mask()) ok = false;
     if (!test_concurrent_multislot_hook_safety()) ok = false;
+    if (!test_llama_hook_k4v4_kvlinc_ssd_savings_and_fidelity()) ok = false;
 
     if (!ok || g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
         return 1;
     }
-    std::cout << "ALL 4 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
+    std::cout << "ALL 5 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
     return 0;
 }

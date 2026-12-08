@@ -240,6 +240,7 @@ struct LlamaHookConfig {
     GgmlKvDtype kv_dtype = GgmlKvDtype::F16;
     KvTensorLayout k_layout = KvTensorLayout::LlamaRowMajor;
     KvTensorLayout v_layout = KvTensorLayout::LlamaRowMajor;
+    KvCodec kv_codec = KvCodec::K8V4_FWHT_V;
 
     /**
      * Optional Layer-Selective Retrieval Tiering mask:
