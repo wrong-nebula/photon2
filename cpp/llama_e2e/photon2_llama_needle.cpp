@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -66,7 +67,9 @@ struct Options {
     uint32_t super = 512;
     uint32_t window = 32;
     uint32_t min_prefix = 64;
-    uint32_t top_k = 4;
+    uint32_t top_k = 4;          /* blocks picked by shared terms */
+    uint32_t value_top_k = 4;    /* blocks picked by value similarity */
+    uint32_t value_stride = 4;   /* the value index keeps every value_stride-th layer, 0 = none */
     bool neighbor = true;        /* also restore the block after each picked one */
     bool sink = true;            /* always restore block 0 */
     int32_t threads = 4;
@@ -308,6 +311,8 @@ bool parse_args(int argc, char **argv, Options *opt) {
         else if (a == "--super") ok = u32(&opt->super);
         else if (a == "--window") ok = u32(&opt->window);
         else if (a == "--top-k") ok = u32(&opt->top_k);
+        else if (a == "--value-top-k") ok = u32(&opt->value_top_k);
+        else if (a == "--value-stride") ok = u32(&opt->value_stride);
         else if (a == "--no-neighbor") opt->neighbor = false;
         else if (a == "--no-sink") opt->sink = false;
         else ok = false;
@@ -346,7 +351,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
             "usage: %s -m model.gguf --doc-file document.txt --qa-file questions.tsv\n"
             "          [--system TEXT] [--warm-question TEXT] [--n-answer N] [--n-ctx N] [--n-batch N]\n"
-            "          [--leaf N] [--super N] [--window N] [--top-k N] [--no-neighbor] [--no-sink]\n"
+            "          [--leaf N] [--super N] [--window N] [--top-k N] [--value-top-k N] [--value-stride N]\n"
+            "          [--no-neighbor] [--no-sink]\n"
             "          [--codec k8v4|k8v4_fwht_v|k4v4_fwht_lut|k4v4_kvlinc] [--flash auto|on|off]\n"
             "          [--kv-type f16|f32] [--threads N] [--n-gpu-layers N] [--ssd-dir DIR]\n"
             "questions.tsv: question <TAB> expected answer [<TAB> text in the document that holds it]\n",
@@ -409,6 +415,8 @@ int main(int argc, char **argv) {
     hcfg.cache_cfg.ssd_cache_dir = opt.ssd_dir.empty() ? nullptr : opt.ssd_dir.c_str();
     hcfg.kv_codec = codec;
     hcfg.retrieval.top_k = opt.top_k;
+    hcfg.retrieval.value_top_k = opt.value_top_k;
+    hcfg.value_layer_stride = opt.value_stride;
     hcfg.retrieval.expand_right_neighbor = opt.neighbor;
     hcfg.retrieval.pin_sink_block = opt.sink;
 
@@ -441,9 +449,14 @@ int main(int argc, char **argv) {
         std::printf("model: %s (n_ctx_train %d), kv buffer %s, flash_attn %d, kv %s\n", desc,
                     llama_model_n_ctx_train(model), ggml_backend_buffer_name(kv_buf),
                     ctx->get_cparams().flash_attn ? 1 : 0, opt.kv_type.c_str());
-        std::printf("photon2: leaf %u, super %u, window %u, top_k %u, neighbor %d, sink %d, codec %s\n",
-                    opt.leaf, opt.super, opt.window, opt.top_k, opt.neighbor ? 1 : 0, opt.sink ? 1 : 0,
-                    opt.codec.c_str());
+        std::printf("photon2: leaf %u, super %u, window %u, top_k %u, value_top_k %u, neighbor %d, sink %d, codec %s\n",
+                    opt.leaf, opt.super, opt.window, opt.top_k, opt.value_top_k, opt.neighbor ? 1 : 0,
+                    opt.sink ? 1 : 0, opt.codec.c_str());
+        std::printf("value index layers:");
+        for (uint32_t l : hook->value_layers()) {
+            std::printf(" %u", l);
+        }
+        std::printf("%s\n", hook->value_layers().empty() ? " none" : "");
     }
 
     /* warm the backend up before anything is timed */
@@ -466,6 +479,8 @@ int main(int argc, char **argv) {
     const double ms_commit = now_ms() - t0;
     std::printf("first turn: %u tokens decoded in %.0f ms, commit status %d, %u tokens committed in %.0f ms\n",
                 n_warm, ms_cold, st_commit, n_committed, ms_commit);
+    std::printf("value index: %zu bytes (%.0f per committed token)\n", hook->value_index_bytes(),
+                n_committed > 0u ? static_cast<double>(hook->value_index_bytes()) / n_committed : 0.0);
     if (st_commit != P2_OK || n_committed == 0u) {
         return 2;
     }
@@ -482,6 +497,9 @@ int main(int argc, char **argv) {
     double ms_ref_tail = 0.0;
     uint32_t n_needle_in_prefix = 0;
     uint32_t n_needle_picked = 0;
+    double sum_ms_query = 0.0;        /* decoding the question alone, part of the restore */
+    uint32_t n_needle_by_terms = 0;   /* picked by shared terms (or the sink) */
+    uint32_t n_needle_by_values = 0;  /* picked by value similarity */
     uint64_t sum_matched = 0;
 
     for (size_t qi = 0; qi < qas.size(); ++qi) {
@@ -580,6 +598,17 @@ int main(int argc, char **argv) {
         ModeResult results[N_MODES];
         Generated forced[N_MODES];
 
+        /* ---- the part of the restore that decodes the question alone, timed on its own ---- */
+        double ms_query = 0.0;
+        if (opt.value_top_k > 0u && !hook->value_layers().empty()) {
+            photon2::QueryValues qv;
+            t0 = now_ms();
+            if (ctx->photon2_query_values(SEQ_TEST, q_tokens.data(), static_cast<uint32_t>(q_tokens.size()), &qv)) {
+                ms_query = now_ms() - t0;
+            }
+        }
+        sum_ms_query += ms_query;
+
         /* ---- restored: the blocks picked for the question raw, the rest pooled ---- */
         photon2::SlotRestoreResult res{};
         std::vector<photon2::RestoredCell> layout;
@@ -605,22 +634,55 @@ int main(int argc, char **argv) {
             first_cell = std::min(first_cell, pc.second);
         }
 
+        /* the blocks each way of picking restores raw: the hits and their right neighbours */
+        const uint32_t matched_blocks = matched / opt.leaf;
+        auto with_neighbours = [&](const std::vector<photon2::EngramHit> &hits, bool sink) {
+            std::set<uint32_t> out;
+            if (sink && opt.sink && matched_blocks > 0u) {
+                out.insert(0u);
+            }
+            for (const auto &h : hits) {
+                out.insert(h.block_index);
+                if (opt.neighbor && h.block_index + 1u < matched_blocks) {
+                    out.insert(h.block_index + 1u);
+                }
+            }
+            return out;
+        };
+        const std::set<uint32_t> by_terms = with_neighbours(res.evidence_hits, true);
+        const std::set<uint32_t> by_values = with_neighbours(res.value_hits, false);
+
         const bool needle_in_prefix = needle_first >= 0 && needle_last < static_cast<int64_t>(matched);
         bool needle_picked = needle_in_prefix;
+        bool needle_terms = needle_in_prefix;
+        bool needle_values = needle_in_prefix;
         if (needle_in_prefix) {
             for (int64_t b = needle_first / opt.leaf; b <= needle_last / opt.leaf; ++b) {
+                const uint32_t ub = static_cast<uint32_t>(b);
                 needle_picked = needle_picked &&
-                    std::find(res.full_promoted_blocks.begin(), res.full_promoted_blocks.end(),
-                              static_cast<uint32_t>(b)) != res.full_promoted_blocks.end();
+                    std::find(res.full_promoted_blocks.begin(), res.full_promoted_blocks.end(), ub) !=
+                        res.full_promoted_blocks.end();
+                needle_terms = needle_terms && by_terms.count(ub) > 0u;
+                needle_values = needle_values && by_values.count(ub) > 0u;
             }
         }
         n_needle_in_prefix += needle_in_prefix ? 1u : 0u;
         n_needle_picked += needle_picked ? 1u : 0u;
+        n_needle_by_terms += needle_terms ? 1u : 0u;
+        n_needle_by_values += needle_values ? 1u : 0u;
 
         std::printf("  matched %u of %u tokens -> %zu cells (%u pooled + %zu raw); raw blocks:", matched,
                     n_tokens, layout.size(), n_pooled, layout.size() - n_pooled);
         for (uint32_t b : res.full_promoted_blocks) {
             std::printf(" %u", b);
+        }
+        std::printf("\n  picked by shared terms:");
+        for (const auto &h : res.evidence_hits) {
+            std::printf(" %u", h.block_index);
+        }
+        std::printf("; by value similarity:");
+        for (const auto &h : res.value_hits) {
+            std::printf(" %u (%.1f)", h.block_index, h.score);
         }
         if (needle_first < 0) {
             std::printf("\n  needle text not found in the prompt\n");
@@ -630,7 +692,10 @@ int main(int argc, char **argv) {
                         static_cast<long long>(needle_first / opt.leaf),
                         needle_first / opt.leaf != needle_last / opt.leaf ? " and the next" : "",
                         !needle_in_prefix ? "after the restored prefix, decoded again"
-                        : needle_picked ? "picked, restored raw" : "NOT picked, pooled");
+                        : !needle_picked ? "NOT picked, pooled"
+                        : needle_terms && needle_values ? "picked by shared terms and by values, restored raw"
+                        : needle_terms ? "picked by shared terms, restored raw"
+                        : "picked by values only, restored raw");
         }
 
         results[0].cells = static_cast<uint32_t>(layout.size());
@@ -644,10 +709,15 @@ int main(int argc, char **argv) {
         photon2::SlotRestoreResult res2{};
         st = ctx->photon2_restore_prefix(SEQ_TEST, ns, tokens.data(), n_tokens, qa.question,
                                          q_tokens.data(), static_cast<uint32_t>(q_tokens.size()), &res2);
-        if (st == P2_OK && res2.hit) {
+        if (st == P2_OK && res2.hit && res2.full_promoted_blocks == res.full_promoted_blocks) {
             std::vector<llama_kv_cache::photon2_cell> cells;
             for (const auto &c : layout) {
                 cells.push_back({c.pos, c.token, 0.0f});
+            }
+            /* the restore decodes the question first, which can move where the cells go */
+            first_cell = kv->get_cells(SEQ_TEST).size();
+            for (const auto &pc : kv->get_cells(SEQ_TEST).seq_pos_get(SEQ_TEST)) {
+                first_cell = std::min(first_cell, pc.second);
             }
             /* the cells are found again at the same place, so their K and V stay as restored */
             if (kv->photon2_set_cells(SEQ_TEST, cells) == static_cast<int32_t>(first_cell)) {
@@ -674,6 +744,7 @@ int main(int argc, char **argv) {
             const photon2::EvidenceSelectionOptions saved = hook->config().retrieval;
             photon2::EvidenceSelectionOptions all = saved;
             all.top_k = n_tokens / opt.leaf + 1u;
+            all.value_top_k = 0u; /* every block is picked anyway, and the query is the whole prefix */
             hook->set_retrieval_options(all);
             llama_memory_seq_rm(mem, SEQ_TEST, -1, -1);
             photon2::SlotRestoreResult res3{};
@@ -705,15 +776,16 @@ int main(int argc, char **argv) {
                         r.cells, r.m.kl_mean, 100.0 * r.m.top1, r.answer.c_str(), r.correct ? "correct" : "wrong");
             add_total(&totals[k], r, n_vocab, ref, forced[k]);
         }
-        std::printf("  time to the first answer token: restore %.0f ms + rest of the prompt %.0f ms\n",
-                    results[0].ms_setup, results[0].ms_tail);
+        std::printf("  time to the first answer token: restore %.0f ms (question decoded alone %.0f ms) + "
+                    "rest of the prompt %.0f ms\n", results[0].ms_setup, ms_query, results[0].ms_tail);
     }
 
     const size_t n_q = qas.size();
     std::printf("\n=== summary over %zu questions ===\n", n_q);
     std::printf("exact prefix: %u of %zu answers correct\n", n_ref_correct, n_q);
-    std::printf("needle block picked: %u of %u needles that lie in the restored prefix\n", n_needle_picked,
-                n_needle_in_prefix);
+    std::printf("needle block picked: %u of %u needles that lie in the restored prefix "
+                "(by shared terms %u, by value similarity %u)\n",
+                n_needle_picked, n_needle_in_prefix, n_needle_by_terms, n_needle_by_values);
     std::printf("%-38s %8s %9s %12s %8s %9s\n", "prefix", "cells", "mean KL", "KL 1st tok", "top-1", "correct");
     for (const ModeTotal &t : totals) {
         if (t.n == 0u) {
@@ -730,9 +802,11 @@ int main(int argc, char **argv) {
         std::printf("time to the first answer token, single run, not a benchmark:\n"
                     "  whole prompt decoded (first turn, %u tokens)        %7.0f ms\n"
                     "  photon2 restore + rest of the prompt (%.0f cells)   %7.0f ms\n"
+                    "    of which the question decoded alone            %7.0f ms\n"
                     "  exact prefix kept in the KV cache (%.0f cells)     %7.0f ms\n",
                     n_warm, ms_cold, static_cast<double>(totals[0].cells) / totals[0].n,
-                    totals[0].ms / totals[0].n, static_cast<double>(sum_matched) / totals[0].n,
+                    totals[0].ms / totals[0].n, sum_ms_query / static_cast<double>(n_q),
+                    static_cast<double>(sum_matched) / totals[0].n,
                     ms_ref_tail / static_cast<double>(n_q));
     }
     const photon2::CacheStats stats = hook->cache_stats();

@@ -7,11 +7,11 @@ This directory provides a **zero-dependency C11 + C++17** upstream integration l
 | File | Role |
 | :--- | :--- |
 | `photon2_ggml_adapter.hpp` / `.cpp` | Full thread-safe C ABI lifecycle (`p2_cache_open`, `p2_radix_match`, `p2_scratchpad_fork`, `p2_scratchpad_promote_k8v4`, `p2_scratchpad_release`) + `photon2::GgmlKvBridge` (including `fork_and_restore_tiered` & ABI v1.1 `KvCodec` selection: `K8V4`, `K8V4_FWHT_V`, `K4V4_KVLINC`, `K4V4_FWHT_LUT`) + Tier 2 NVMe `.pk8v4` persistence. |
-| `llama_photon2_hook.hpp` / `.cpp` | High-level `photon2::LlamaPhoton2Hook`: stride-aware (`nb[0..3]`) GGML F16/F32 K/V capture & write-back (row-major K/V + transposed V), `apply_kq_mask_log_mass_bias`, zero-Python C++17 4-stage `ByteEngramScorer` over `p2_hash_bytes_64`, Block 0 sink pinning + right-neighbor guard, and `critical_layers` tiering. |
+| `llama_photon2_hook.hpp` / `.cpp` | High-level `photon2::LlamaPhoton2Hook`: stride-aware (`nb[0..3]`) GGML F16/F32 K/V capture & write-back (row-major K/V + transposed V), `apply_kq_mask_log_mass_bias`, zero-Python C++17 4-stage `ByteEngramScorer` over `p2_hash_bytes_64`, block selection by value similarity (`ValueBlockIndex`), Block 0 sink pinning + right-neighbor guard, and `critical_layers` tiering. |
 | `patches/llama_cpp_photon2.patch` | Unified diff wiring `LLAMA_PHOTON2` into upstream `llama.cpp` (`CMakeLists.txt`, `src/CMakeLists.txt`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h/.cpp`, `src/llama-context.h/.cpp`). |
 | `scripts/apply_to_llama_cpp.sh` | One-command helper to symlink/copy `photon2` into `<llama.cpp>/third_party/photon2` and apply (or `--check` / `--reverse`) the patch. |
 | `CMakeLists.txt` | Builds static & shared `libphoton2_ggml` (`photon2::ggml`) + CTest targets `test_ggml_adapter` and `test_llama_hook`. |
-| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (12 test suites total, verified under ASan/UBSan & TSan). |
+| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (13 test suites total, verified under ASan/UBSan & TSan). |
 | `llama_e2e/` | `photon2-llama-e2e`: end-to-end check on a tiny GGUF model, run in CI (section 3). `photon2-llama-needle`: needle question answering on a chat model (section 4). Both build only inside a patched `llama.cpp` tree. |
 
 ## Architecture Overview
@@ -20,12 +20,16 @@ This directory provides a **zero-dependency C11 + C++17** upstream integration l
 llama_context::photon2_commit_prefix (after the prompt was decoded)
         ├─ 1. find the cell of every position of the sequence (llama_kv_cells)
         ├─ 2. LlamaPhoton2Hook::capture_kv_cache_block() per layer and leaf block [strided F16/F32 read]
-        └─ 3. LlamaPhoton2Hook::commit_evaluated_prefix() [radix insert, Tier 2 encode, Byte-Engram index]
+        └─ 3. LlamaPhoton2Hook::commit_evaluated_prefix() [radix insert, Tier 2 encode, Byte-Engram index,
+                                                           V rows of every value_layer_stride-th layer into a ValueBlockIndex]
 
 llama_context::photon2_restore_prefix (before the prompt is decoded)
+        ├─ 0. on a hit, if the namespace has a value index: photon2_query_values()
+        │       [decode the question alone in seq_id, read its V in the kept layers, remove it again]
         ├─ 1. LlamaPhoton2Hook::plan_prefix_restore()
         │       ├─ p2_radix_match() [O(depth), left-aligned, trailing_window]
         │       ├─ ByteEngramScorer::select_evidence_blocks() [C++17 over p2_hash_bytes_64, zero Python]
+        │       ├─ ValueBlockIndex::score_blocks() [blocks whose values are closest to the question's]
         │       └─ GgmlKvBridge::fork_and_restore_tiered() [single-pass NVMe .pk8v4 load + exact inclusion-exclusion]
         ├─ 2. LlamaPhoton2Hook::restored_cell_layout() [position, token and log(m) bias of every cell]
         ├─ 3. llama_kv_cache::photon2_set_cells() [the cells replace the sequence in llama_kv_cells]
@@ -44,14 +48,16 @@ What works, checked by `photon2-llama-e2e` on a tiny model (section 3) and measu
 - **Commit.** `photon2_commit_prefix()` captures the K/V of a decoded prompt from the KV cache and stores its complete leaf blocks.
 - **Restore.** `photon2_restore_prefix()` writes a cached prefix back, registers its cells with their positions, and the next decode attends to them. Only the trailing tokens are decoded.
 - **`log(m)` bias.** A pooled cell carries its bias in the cell itself, so it reaches attention with and without flash attention and with the `kv_rows` mask, and it is gone as soon as the cell is removed or reused.
-- **Answers from a restored prefix.** On `Qwen2.5-0.5B-Instruct` with a 5,088-token document, a prefix restored in 294 cells answers 8 of 8 needle questions like the exact prefix does, as long as the block that holds the fact is picked.
+- **Answers from a restored prefix.** On `Qwen2.5-0.5B-Instruct` with a 5,088-token document, a prefix restored in 358 cells answers 8 of 8 needle questions like the exact prefix does, as long as the block that holds the fact is picked.
+- **Blocks picked for questions in other words.** Besides the blocks that share terms with the question, a restore picks the blocks whose stored values are closest to the question's own values. On `Qwen2.5-0.5B-Instruct` the block with the fact is picked for 35 of 45 paraphrased questions over two documents, against 14 of 45 by shared terms alone (section 4).
 
 Not done yet:
 
 - **Nothing in `llama.cpp` calls it.** There is no CLI or server flag and no public C API; a frontend has to call the `llama_context` members itself, as the driver does.
-- **A fact in a block that was not picked is lost.** Pooled cells do not carry it (section 4), and blocks are picked by shared terms, so a question in other words can miss its block.
+- **A fact in a block that was not picked is lost.** Pooled cells do not carry it (section 4). Selection still misses the block for 10 of the 45 paraphrased questions on `Qwen2.5-0.5B-Instruct`, and when it is picked, a paraphrased question is still answered worse than with every block raw: 14 of 45 right, against 20 of 45 with every block raw.
+- **Selection by value similarity costs memory and time.** Its index stays in RAM and is not written to the SSD tier: 1,537 bytes per committed token on `Qwen2.5-0.5B-Instruct` (6 of 24 layers), 2,690 on `SmolLM2-135M-Instruct` (7 of 30). A restore first decodes the question on its own, which took 29 to 39 ms on Metal and 83 to 86 ms on CPU for `Qwen2.5-0.5B-Instruct` in section 4, and it restores 64 to 224 more cells there. The question decode overwrites the logits of the last decode, and a question longer than `n_batch` is cut to its first `n_batch` tokens. `retrieval.value_top_k = 0` skips the question decode; `value_layer_stride = 0` also drops the index.
 - **The evidence index is per namespace and block number, not per prefix.** Two different documents committed under one namespace share it, so use one namespace per document.
-- **Few models and backends were run:** `stories15M-q4_0.gguf` for the checks (CPU on Apple M1 and Linux, Metal), `Qwen2.5-0.5B-Instruct` and `SmolLM2-135M-Instruct` for question answering (Metal and CPU on Apple M1), one 5K-token document with 8 questions. No CUDA or Vulkan, no larger model, no longer context.
+- **Few models and backends were run:** `stories15M-q4_0.gguf` for the checks (CPU on Apple M1 and Linux, Metal), `Qwen2.5-0.5B-Instruct` and `SmolLM2-135M-Instruct` for question answering (Metal and CPU on Apple M1), two invented documents of about 5K tokens with 45 facts. No CUDA or Vulkan, no larger model, no longer context.
 - **There are no TTFT, RAM or SSD benchmarks for `llama.cpp`,** only the single-run timings in section 4.
 - **A sequence with pooled cells cannot be saved.** `llama_state_*` fails for it (returns 0) instead of writing a state that would lose the bias.
 - **Backends that keep the KV cache outside host memory are not optimised.** Their K/V tensors are copied whole: read once per commit, read and written once per restore. This path is checked on Metal only.
@@ -107,7 +113,9 @@ hcfg.cache_cfg.trailing_window    = 2050;
 hcfg.cache_cfg.min_prefix_tokens  = 4096;
 hcfg.cache_cfg.ssd_cache_dir      = "/var/cache/photon2";
 hcfg.kv_codec                     = photon2::KvCodec::K8V4_FWHT_V; // Or KvCodec::K4V4_KVLINC (-33.6% SSD)
-hcfg.retrieval.top_k              = 4;
+hcfg.retrieval.top_k              = 4;  // blocks picked by shared terms
+hcfg.retrieval.value_top_k        = 4;  // blocks picked by value similarity (0: off)
+hcfg.value_layer_stride           = 4;  // layers 2, 6, 10, ... keep their V for that (0: no index)
 hcfg.retrieval.pin_sink_block     = true;
 hcfg.retrieval.expand_right_neighbor = true;
 // Leave hcfg.critical_layers empty here (see below).
@@ -138,6 +146,8 @@ const int32_t st = ctx->photon2_commit_prefix(seq_id, ns_hash, prompt_tokens, n_
 
 It waits for pending computations (`synchronize()`), detokenizes each leaf block so that blocks can later be picked by the text of a question as well as by its token ids, reads the sequence's cells from `llama_kv_cells`, and captures a leaf block only if its cells are contiguous, sit at the block's positions, hold exactly `prompt_tokens[pos]`, carry no bias and have no pending position shift. Blocks that are already in the photon2 cache need no capture, so a prefix that was restored with pooled cells can be committed again and stays as long as it was. The committed prefix is made of whole leaf blocks, and nothing is committed for a prompt shorter than `min_prefix_tokens`. `trailing_window` applies at restore: a match never covers the last `trailing_window` tokens of the prompt.
 
+The capture also keeps the V rows of every `value_layer_stride`-th layer, and the commit adds those of the newly committed blocks to the namespace's value index (F16 rows, with a mean and a scale per dimension over all rows). The index only grows: a block keeps the rows it was first committed with, as the cache keeps the first copy of a block, so committing a restored prefix does not replace them with the codec's lossy copy.
+
 `ggml_tensor_to_view()` copies GGML's `type`, `ne[0..3]` and byte strides `nb[0..3]`. That is the right view for the row-major `[n_embd_gqa, kv_size, n_stream]` layout. The transposed V cache (`v_trans == true`, flash attention off) is allocated with the same `ne` but addressed as `[kv_size, n_embd_v_gqa, n_stream]`, so the patch swaps `ne[0]` and `ne[1]` and sets `nb[1] = nb[0] * ne[0]` for it.
 
 ### Hook C: Fork-on-Query Restore (`llama_context::photon2_restore_prefix`)
@@ -155,6 +165,8 @@ if (st == P2_OK && res.hit) {
     // miss: seq_id is unchanged. Error after a hit: seq_id is empty. Decode the whole prompt.
 }
 ```
+
+Blocks are picked in two ways. `top_k` blocks share the most terms with `active_query_text` and `active_query_tokens` (Byte-Engram). Another `value_top_k` blocks hold the values closest to the question's: on a hit, and if the namespace has a value index, the question tokens are first decoded on their own in `seq_id` at positions `0 .. n_query_tokens - 1`, their V is read in the kept layers, and they are removed again. Each question token is compared with every token of the prefix (cosine of the centred and scaled V, summed over the kept layers); a block's score for that token is its best match, z-scored over the blocks, and a block's score for the question is the sum of the positive parts. With `expand_right_neighbor` a picked block brings its right neighbour, and with `pin_sink_block` block 0 is always picked. The question decode overwrites the logits of the last decode and is cut to the first `n_batch` tokens. A miss is found before it, so a miss still leaves `seq_id` unchanged.
 
 On a hit the restored prefix **replaces** the sequence, like `llama_state_seq_set_data()` does. Each layer gets the same cells, in this order:
 
@@ -200,8 +212,8 @@ Measured with `stories15M-q4_0.gguf` on the CPU backend (Apple M1, `--n-gpu-laye
 | :--- | ---: | ---: | ---: | ---: |
 | none | 0 | 3.7775 | 12.0037 | 25.0% |
 | restored, all 14 blocks raw | 448 | 0.0144 | 0.0765 | 83.3% |
-| restored, 5 blocks raw + 3 pooled cells with `log(m)` bias | 163 | 0.4962 | 1.5122 | 79.2% |
-| same 163 cells, bias removed | 163 | 0.6596 | 1.5866 | 79.2% |
+| restored, 6 blocks raw + 3 pooled cells with `log(m)` bias | 195 | 0.5012 | 1.5155 | 75.0% |
+| same 195 cells, bias removed | 195 | 0.6585 | 1.6221 | 79.2% |
 
 The all-raw row is the loss of the Tier 2 codec alone on this model. The pooled rows show that the bias reaches attention; a model this small, run far beyond its 128-token training context, is no measure of how well pooling preserves answers.
 
@@ -218,11 +230,11 @@ The all-raw restore in other configurations, same prompt:
 | Metal, unified KV cache (`kv_rows` mask) | 0.0127 | 0.0708 | 91.7% |
 | Metal, flash attention off | 0.0133 | 0.0797 | 91.7% |
 
-All checks of the driver pass in each of these. The default configuration and the flash-off, unified and `k4v4_kvlinc` rows also pass on Linux aarch64 (GCC 13, CPU). On Metal the pooled restore gives mean KL 0.505 with the bias and 0.672 without. Decoding the whole prompt as one batch instead of two differs from the reference by a mean KL of 0.000017 on the M1 CPU backend with flash attention and by 0 elsewhere, which is the noise floor of the comparison.
+All checks of the driver pass in each of these. The default configuration and the flash-off, unified and `k4v4_kvlinc` rows also pass on Linux aarch64 (GCC 13, CPU). On Metal the pooled restore gives mean KL 0.508 with the bias and 0.669 without. Decoding the whole prompt as one batch instead of two differs from the reference by a mean KL of 0.000017 on the M1 CPU backend with flash attention and by 0 elsewhere, which is the noise floor of the comparison.
 
 ## 4. Needle Question Answering on a Chat Model
 
-`photon2-llama-needle` decodes a document with a first question once, commits it, and then answers further questions about the same document from a restored prefix. Each answer is compared with the one after the exact prefix: KL divergence over the answer tokens (the reference answer is fed, so every token has the same history), whether the block that holds the fact was picked, and whether the generated answer contains the expected text.
+`photon2-llama-needle` decodes a document with a first question once, commits it, and then answers further questions about the same document from a restored prefix. Each answer is compared with the one after the exact prefix: KL divergence over the answer tokens (the reference answer is fed, so every token has the same history), whether the block that holds the fact was picked and by which selection, and whether the generated answer contains the expected text.
 
 ```bash
 cmake --build build --target photon2-llama-needle --parallel 4
@@ -230,42 +242,70 @@ cmake --build build --target photon2-llama-needle --parallel 4
     --doc-file cpp/llama_e2e/data/needle_doc.txt --qa-file cpp/llama_e2e/data/needle_qa.tsv
 ```
 
-The document ([`llama_e2e/data/needle_doc.txt`](llama_e2e/data/needle_doc.txt), written by `make_needle_doc.py`) is an invented handbook of 46 sections with 8 facts to ask for and 17 facts of the same kind that no question asks for (other door codes, other radio channels). `needle_qa.tsv` asks in the words of the document, `needle_qa_paraphrase.tsv` asks for the same facts in other words.
+The documents, written by [`make_needle_doc.py`](llama_e2e/data/make_needle_doc.py), are invented handbooks of 46 sections. Each fact stands in one sentence, and other facts of the same kind (other door codes, other radio channels) stand elsewhere, so that a question cannot be answered from the wrong passage.
 
-Measured with `Qwen2.5-0.5B-Instruct` (`q4_k_m`, 24 layers) on Metal (Apple M1), F16 KV cache, codec `k8v4_fwht_v`, leaf blocks of 32 tokens, 512-token superblocks. The prompt has about 5,140 tokens, of which 5,088 are restored. 8 questions per row; "correct" counts answers that contain the expected text.
+| Document | Facts | Asked in the words of the document | Asked in other words |
+| :--- | :--- | :--- | :--- |
+| `needle_doc.txt`, a station | 8 | `needle_qa.tsv` | `needle_qa_paraphrase.tsv` |
+| | the other 17 | `needle_qa_more.tsv` | `needle_qa_more_paraphrase.tsv` |
+| `needle2_doc.txt`, a clinic | 20 | `needle2_qa.tsv` | `needle2_qa_paraphrase.tsv` |
 
-**Questions in the words of the document** (the exact prefix answers 8 of 8; the block with the fact is picked for 8 of 8 at every `top_k` above 0):
+Measured with `Qwen2.5-0.5B-Instruct` (`q4_k_m`, 24 layers) on Metal (Apple M1), F16 KV cache, codec `k8v4_fwht_v`, leaf blocks of 32 tokens, 512-token superblocks. The prompt has about 5,140 tokens of which 5,088 are restored (clinic: 4,823 and 4,768). "Defaults" is `top_k 4` and `value_top_k 4`; "terms only" is `value_top_k 0`, the selection before value similarity was added. "Correct" counts answers that contain the expected text.
+
+**The 8 station facts in the words of the document** (the exact prefix answers 8 of 8; the block with the fact is picked for 8 of 8 in every row with `top_k` above 0):
 
 | Prefix | Cells | Mean KL | Correct |
 | :--- | ---: | ---: | ---: |
 | none (the question alone) | 0 | 1.646 | 0/8 |
 | restored, every block raw | 5,088 | 0.0007 | 8/8 |
-| restored, `top_k 4` (default): picked blocks raw + pooled cells | 294 | 0.018 | 8/8 |
-| same cells, `log(m)` bias removed | 294 | 0.044 | 7/8 |
-| same cells, pooled ones hidden | 284 | 0.045 | 7/8 |
-| restored, `top_k 1` | 138 | 0.041 | 8/8 |
-| restored, `top_k 2` | 186 | 0.033 | 8/8 |
-| restored, `top_k 8` | 498 | 0.014 | 8/8 |
-| restored, `top_k 0`: only block 0 raw, everything else pooled | 42 | 1.585 | 0/8 |
+| restored, defaults: picked blocks raw + pooled cells | 358 | 0.017 | 8/8 |
+| same cells, `log(m)` bias removed | 358 | 0.069 | 7/8 |
+| same cells, pooled ones hidden | 348 | 0.070 | 7/8 |
+| restored, terms only, `top_k 4` | 294 | 0.018 | 8/8 |
+| restored, terms only, `top_k 1` | 138 | 0.041 | 8/8 |
+| restored, terms only, `top_k 2` | 186 | 0.033 | 8/8 |
+| restored, terms only, `top_k 8` | 498 | 0.014 | 8/8 |
+| restored, terms only, `top_k 0`: only block 0 raw, everything else pooled | 42 | 1.585 | 0/8 |
 
-**The same facts asked in other words** (the exact prefix itself answers only 4 of 8):
+**Facts asked in other words.** "Picked" counts the questions whose fact block was restored raw, and how many of them shared terms and value similarity each found:
 
-| Prefix | Cells | Fact block picked | Mean KL | Correct |
-| :--- | ---: | ---: | ---: | ---: |
-| restored, every block raw | 5,088 | all | 0.0017 | 5/8 |
-| restored, `top_k 4` | 290 | 5/8 | 0.688 | 4/8 |
-| restored, `top_k 8` | 526 | 6/8 | 0.440 | 5/8 |
-| restored, `top_k 16` | 946 | 6/8 | 0.392 | 4/8 |
-| restored, `top_k 32` | 1,706 | 7/8 | 0.373 | 5/8 |
+| Questions | Prefix | Cells | Picked (terms / values) | Mean KL | Correct |
+| :--- | :--- | ---: | :--- | ---: | ---: |
+| station, 8 facts (exact prefix: 4/8) | every block raw | 5,088 | all | 0.0017 | 5/8 |
+| | defaults | 454 | 7/8 (5 / 7) | 0.420 | 5/8 |
+| | terms only, `top_k 4` | 290 | 5/8 | 0.688 | 4/8 |
+| | terms only, `top_k 8` | 526 | 6/8 | 0.440 | 5/8 |
+| | terms only, `top_k 32` | 1,706 | 7/8 | 0.373 | 5/8 |
+| station, the other 17 (exact prefix: 7/17) | every block raw | 5,088 | all | 0.0035 | 8/17 |
+| | defaults | 479 | 15/17 (6 / 15) | 0.371 | 6/17 |
+| | terms only, `top_k 4` | 292 | 6/17 | 0.725 | 3/17 |
+| | terms only, `top_k 8` | 526 | 9/17 | 0.567 | 4/17 |
+| clinic, 20 facts (exact prefix: 6/20) | every block raw | 4,768 | all | 0.0039 | 7/20 |
+| | defaults | 514 | 13/20 (3 / 13) | 0.656 | 3/20 |
+| | terms only, `top_k 4` | 290 | 3/20 | 0.937 | 0/20 |
+| | terms only, `top_k 8` | 522 | 4/20 | 0.777 | 3/20 |
+
+**The other facts in the words of the document:**
+
+| Questions | Prefix | Cells | Picked | Mean KL | Correct |
+| :--- | :--- | ---: | :--- | ---: | ---: |
+| station, the other 17 (exact prefix: 17/17) | every block raw | 5,088 | all | 0.0005 | 17/17 |
+| | defaults | 377 | 17/17 | 0.028 | 17/17 |
+| | terms only | 289 | 17/17 | 0.042 | 17/17 |
+| clinic, 20 facts (exact prefix: 17/20) | every block raw | 4,768 | all | 0.0015 | 18/20 |
+| | defaults | 391 | 19/20 | 0.020 | 18/20 |
+| | terms only | 292 | 19/20 | 0.092 | 19/20 |
 
 What these runs show:
 
-- **When the block with the fact is picked, the answer survives.** With the document's own words, 138 to 498 cells in place of 5,088 give the same answers as the exact prefix.
-- **When it is not picked, the fact is gone.** The pooled cells do not carry it: with everything pooled (`top_k 0`) the result is the same as with no prefix. At `top_k 4` the three paraphrased questions whose block was missed are all answered wrongly, including one that the exact prefix gets right.
-- **Selection is by shared terms**, so it misses paraphrases: 5 of 8 blocks at `top_k 4`, 7 of 8 at `top_k 32`. This is the weakest part of the path.
-- **The pooled cells add little.** Without the bias they have no effect (the same numbers as hiding them). With it, the KL at `top_k 4` goes from 0.045 to 0.018 and one more answer is right; at `top_k 1` and for the paraphrases there is hardly any difference, and on `SmolLM2-135M` (below) the answers are worse with them. 8 questions are too few to call either an effect.
+- **When the block with the fact is picked, the answer survives** for questions in the document's words: 138 to 498 cells in place of 5,088 give the same 8 answers as the exact prefix, and with the defaults the other two sets are answered as well as with every block raw.
+- **When it is not picked, the fact is gone.** The pooled cells do not carry it: with everything pooled (`top_k 0`) the result is the same as with no prefix.
+- **Value similarity finds the block where shared terms miss it.** Over the 45 facts asked in other words it picks the block for 35, against 14 for shared terms at `top_k 4` and 19 at `top_k 8`, which takes about as many cells (522 to 526, against 454 to 514 for the defaults). The answers follow: 14 of 45 right, against 7 and 12. Still missed: 1 of 8, 2 of 17 and 7 of 20.
+- **A picked block is not enough for a question in other words.** With the defaults the KL stays at 0.37 to 0.66, against 0.002 to 0.004 with every block raw, and 14 of 45 answers are right, against 20 of 45 with every block raw and 17 of 45 with the exact prefix.
+- **Where shared terms already find the block, value similarity costs cells:** 64 to 99 more. The KL goes down (0.018 to 0.017, 0.042 to 0.028, 0.092 to 0.020), and one clinic answer fewer is right.
+- **The `log(m)` bias helps on questions in the document's words, not otherwise.** Without it the pooled cells have no effect (the same numbers as hiding them). With it, on the three sets in the document's words, the KL goes from 0.069, 0.050 and 0.035 to 0.017, 0.028 and 0.020, and 43 of 45 answers are right instead of 39. On the paraphrased sets it lowers the KL a little (0.438, 0.387, 0.683 to 0.420, 0.371, 0.656) and 14 answers are right instead of 16. On `SmolLM2-135M` (below) it makes the answers worse.
 
-Other runs, document-worded questions at `top_k 4`:
+Other runs, the 8 station facts in the words of the document, terms only at `top_k 4`:
 
 | Run | Restored: mean KL | Correct | Every block raw: mean KL |
 | :--- | ---: | ---: | ---: |
@@ -273,19 +313,31 @@ Other runs, document-worded questions at `top_k 4`:
 | codec `k4v4_kvlinc` | 0.021 | 8/8 | 0.0020 |
 | Tier 2 files on SSD: 25.1 MB for 5,120 tokens | 0.018 | 8/8 | 0.0007 |
 | 128-token superblocks (40 pooled cells, 324 cells in all) | 0.017 | 8/8 | 0.0007 |
-| `SmolLM2-135M-Instruct` (`Q4_K_M`), Metal | 0.866 | 3/8 | 0.0006 |
 
-`SmolLM2-135M` is too weak for this test: it answers 4 of 8 with the exact prefix, and with a partial prefix it drifts (5 of 8 with the pooled cells hidden, 3 of 8 with them).
+With the defaults on the CPU backend: 358 cells, mean KL 0.018, 8 of 8.
 
-Time to the first answer token, one run each and not a benchmark:
+`SmolLM2-135M-Instruct` (`Q4_K_M`, 30 layers), Metal:
 
-| | Metal | CPU |
+| Questions | Exact prefix | Every block raw | Defaults: picked, KL, correct | Terms only: picked, KL, correct |
+| :--- | ---: | ---: | :--- | :--- |
+| station 8, document's words | 4/8 | 5/8 | 7/8, 0.856, 3/8 | 7/8, 0.866, 3/8 |
+| station 8, other words | 3/8 | 4/8 | 7/8, 1.267, 1/8 | 5/8, 1.295, 1/8 |
+| station 17, other words | 3/17 | 3/17 | 11/17, 1.348, 0/17 | 6/17, 1.430, 0/17 |
+| clinic 20, document's words | 9/20 | 10/20 | 20/20, 1.211, 4/20 | 20/20, 1.412, 0/20 |
+| clinic 20, other words | 2/20 | 2/20 | 10/20, 1.206, 2/20 | 4/20, 1.382, 0/20 |
+
+Value similarity picks more blocks on this model too, but the model is too weak for the test: it answers at most half with the exact prefix, and with a partial prefix it drifts (mean KL above 0.8 in every row; for the 8 station facts, 5 of 8 right with the bias removed and 3 of 8 with it).
+
+Time to the first answer token for the 8 station facts in the document's words, single runs and not a benchmark:
+
+| | Metal, one run | CPU, two runs |
 | :--- | ---: | ---: |
-| whole prompt decoded (5,140 tokens) | 3.3 s | 20.2 s |
-| photon2 restore + rest of the prompt (294 cells) | 132 ms | 292 ms |
-| exact prefix kept in the KV cache (5,088 cells), rest of the prompt | 52 ms | 601 ms |
+| whole prompt decoded (5,140 tokens) | 3.6 s | 13.7 to 21.2 s |
+| photon2 restore + rest of the prompt, defaults (358 cells) | 149 ms | 422 to 519 ms |
+| of which the question decoded alone | 39 ms | 83 to 86 ms |
+| exact prefix kept in the KV cache (5,088 cells), rest of the prompt | 51 ms | 347 to 448 ms |
 
-A restore is far faster than decoding the prompt again. Against a prefix that is still in the KV cache it was slower on Metal and faster on CPU, where attending to 294 cells instead of 5,088 pays for the restore. What it saves in both cases is memory: 294 cells in the KV cache where the exact prefix needs 5,088.
+Terms only (294 cells), the restore took 110 ms on Metal and 443 ms on CPU, one run each. A restore is far faster than decoding the prompt again, and slower than a prefix that is still in the KV cache. What it saves is memory: 358 cells in the KV cache where the exact prefix needs 5,088. The CPU times vary this much between runs on this 16 GB machine.
 
 ## 5. Standalone Build & Verified Test Outputs
 
@@ -339,5 +391,6 @@ ALL 6 C++17 GGML ADAPTER TEST SUITES PASSED (0 warnings, 0 failures).
 [PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety + runtime_profile_id isolation (100 isolated cycles, active_scratchpads=0, canaries intact)
 [PASS] Test 5: llama.cpp hook K4V4_KVLINC SSD compression & strided F16 fidelity (SSD -33.6%, K_cos=0.99812, V_cos=0.99540, default=K8V4_FWHT_V, canaries intact)
 [PASS] Test 6: restored cell layout (256 tokens -> 66 cells: 2 pooled + 64 raw, highest position 255; wide selection -> 256 cells, 0 pooled)
-ALL 6 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).
+[PASS] Test 7: block selection by value similarity (layers 1 and 3 kept, 33280 index bytes; value hit block 5 score 7.82, blocks restored raw 0 2 3 5 6)
+ALL 7 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).
 ```

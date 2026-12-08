@@ -166,6 +166,7 @@ struct EngramHit {
 };
 
 struct EvidenceSelectionOptions {
+    /** Blocks picked by shared terms (`ByteEngramScorer`); 0 picks none that way. */
     uint32_t top_k = 4u;
     uint32_t df_cap = 256u;
     int32_t prox_radius = 3;
@@ -173,6 +174,13 @@ struct EvidenceSelectionOptions {
     double synergy_weight = 0.24;
     bool pin_sink_block = true;
     bool expand_right_neighbor = true;
+    /**
+     * Blocks picked by value similarity (`ValueBlockIndex`): the blocks whose values (V)
+     * are most like the values of the query decoded on its own. They are added to the
+     * blocks picked by shared terms, with their right neighbours if
+     * `expand_right_neighbor`. Needs the query's values (`QueryValues`); 0 picks none.
+     */
+    uint32_t value_top_k = 4u;
 };
 
 /**
@@ -231,6 +239,70 @@ private:
     std::unordered_set<uint64_t> rare_boost_hashes_;
 };
 
+/* ---------- Block Selection by Value Similarity ---------- */
+
+/**
+ * The values (V) of a query that was decoded on its own, for the layers a
+ * `ValueBlockIndex` keeps (`LlamaPhoton2Hook::value_layers()`): `per_layer[i]` holds one
+ * row of `n_heads_kv * head_dim` floats per query token, heads one after the other.
+ */
+struct QueryValues {
+    std::vector<std::vector<float>> per_layer;
+};
+
+/**
+ * Picks the blocks of a prefix that a query asks about by what the tokens mean rather
+ * than by the terms they share with the query, so that a question in other words than
+ * the document still finds the block that answers it.
+ *
+ * It keeps the values (V) of every token of the prefix for a few layers, as the model
+ * computed them in the context of the document. A block's score for a query is, summed
+ * over the query's tokens, how far the best match of that token inside the block stands
+ * above its typical best match in the other blocks: per query token, the cosine of the
+ * best matching token of each block (averaged over the layers), turned into a z-score
+ * over the blocks, and only the positive part counted.
+ *
+ * Both sides are scaled per dimension by the spread of the document's values. The
+ * document's values are centred by their mean over the prefix and the query's by their
+ * mean over the query, because a query decoded on its own sits at a different place in
+ * value space than the same words inside a long document.
+ */
+class ValueBlockIndex {
+public:
+    void clear();
+    uint32_t num_blocks() const noexcept;
+    uint32_t num_layers() const noexcept { return static_cast<uint32_t>(rows_.size()); }
+    /** Bytes held for the values and their statistics. */
+    size_t memory_bytes() const noexcept;
+
+    /**
+     * Add the values of leaf blocks `[0, n_blocks)`: `values_per_layer[i]` holds
+     * `n_blocks * block_size` rows of `row_dim` floats, token after token. Only the blocks
+     * the index does not hold yet are taken, so the values first committed for a block stay,
+     * as its K and V in the cache do; an index of another shape is replaced.
+     */
+    void set_blocks(
+        uint32_t block_size,
+        uint32_t row_dim,
+        uint32_t n_blocks,
+        const std::vector<std::vector<float>> &values_per_layer
+    );
+
+    /**
+     * Score of each block `[0, min(num_blocks(), max_block_exclusive))` for the query,
+     * higher is better and 0 means no evidence. Empty if the query does not fit the index.
+     */
+    std::vector<double> score_blocks(const QueryValues &query, uint32_t max_block_exclusive) const;
+
+private:
+    uint32_t block_size_ = 0u;
+    uint32_t row_dim_ = 0u;
+    uint32_t n_rows_ = 0u;
+    std::vector<std::vector<uint16_t>> rows_;  /* per layer, n_rows_ x row_dim_, F16 */
+    std::vector<std::vector<float>> mean_;     /* per layer, per dimension */
+    std::vector<std::vector<float>> inv_sd_;   /* per layer, per dimension */
+};
+
 /* ---------- High-Level Thread-Safe `llama.cpp` Integration Hook ---------- */
 
 struct LlamaHookConfig {
@@ -252,6 +324,16 @@ struct LlamaHookConfig {
     std::vector<uint32_t> critical_layers;
 
     /**
+     * Layers whose values (V) the evidence index keeps for the selection by value
+     * similarity (`EvidenceSelectionOptions::value_top_k`): every `value_layer_stride`-th
+     * layer, starting at `value_layer_stride / 2` (layers 2, 6, 10, ... for 4), or the
+     * middle layer of a model with fewer layers. 0 keeps none, which turns the selection
+     * by value similarity off. The index costs `2 * n_heads_kv * head_dim` bytes per token
+     * and kept layer.
+     */
+    uint32_t value_layer_stride = 4u;
+
+    /**
      * Optional Zone 1 cache-isolation salt for external zero-weight-edit runtime hooks
      * (e.g., `--control-vector`, dynamic LoRA, or activation-steering profiles). When
      * non-empty, commits and lookups derive an isolated namespace hash so stock and
@@ -265,6 +347,8 @@ struct SlotRestoreResult {
     p2_match_result_t match{};
     p2_usage_telemetry_t telemetry{};
     std::vector<EngramHit> evidence_hits;
+    /** Blocks picked by value similarity, best first (`block_index` and `score` only). */
+    std::vector<EngramHit> value_hits;
     std::vector<uint32_t> full_promoted_blocks;
     std::vector<uint32_t> light_promoted_blocks;
     std::vector<uint32_t> per_layer_kv_slots;
@@ -325,7 +409,11 @@ public:
     GgmlKvBridge &bridge() noexcept { return bridge_; }
     const GgmlKvBridge &bridge() const noexcept { return bridge_; }
 
-    /** Capture one left-aligned leaf block from strided GGML `k_l` and `v_l` tensors. */
+    /**
+     * Capture one left-aligned leaf block from strided GGML `k_l` and `v_l` tensors.
+     * For the layers in `value_layers()` the values are also staged for the evidence index,
+     * which `commit_evaluated_prefix` builds from them.
+     */
     p2_status_t capture_kv_cache_block(
         uint32_t layer_idx,
         uint32_t block_index,
@@ -336,10 +424,39 @@ public:
         uint32_t stream_idx = 0u
     );
 
+    /** Drop every captured block that was not committed yet (`GgmlKvBridge` and index). */
+    void clear_staged_blocks();
+
+    /** Layers whose values the evidence index keeps (`LlamaHookConfig::value_layer_stride`). */
+    const std::vector<uint32_t> &value_layers() const noexcept { return value_layers_; }
+
+    /**
+     * Append the values of the query tokens in cells `[cell_offset, cell_offset + n_tokens)`
+     * of layer `layer_idx` (one of `value_layers()`) to `query`, for a query that was
+     * decoded on its own. Call it in token order for each layer of `value_layers()`.
+     */
+    p2_status_t capture_query_values(
+        uint32_t layer_idx,
+        const GgmlTensorView &v_tensor,
+        uint32_t cell_offset,
+        uint32_t n_tokens,
+        uint32_t stream_idx,
+        QueryValues *query
+    ) const;
+
+    /** Bytes held by the evidence indexes for the selection by value similarity. */
+    size_t value_index_bytes() const;
+
+    /** Whether the namespace has an index for the selection by value similarity. */
+    bool has_value_index(const Hash128 &namespace_hash) const;
+
     /**
      * Commit staged left-aligned KV blocks into the 3-tier radix cache and index all
      * blocks into the zero-Python C++17 Byte-Engram scorer.
      * `block_texts` is optional (may be nullptr; token IDs are always indexed).
+     * The staged values of `value_layers()` go into the index for the selection by value
+     * similarity, for the leading blocks that have them in every such layer.
+     * Every staged block is dropped afterwards, committed or not.
      */
     p2_status_t commit_evaluated_prefix(
         const Hash128 &namespace_hash,
@@ -355,6 +472,8 @@ public:
      * Writes no KV tensor and registers no bias, so the caller can size and place the
      * cells first (`restored_cell_layout`) and then call `write_restored_kv`.
      * `out_result->hit` is false on a miss.
+     * `query_values` (optional) are the values of the query decoded on its own; with them
+     * the blocks picked by value similarity are restored raw as well.
      */
     p2_status_t plan_prefix_restore(
         const Hash128 &namespace_hash,
@@ -363,7 +482,8 @@ public:
         const std::string &query_text,
         const int32_t *query_tokens,
         uint32_t n_query_tokens,
-        SlotRestoreResult *out_result
+        SlotRestoreResult *out_result,
+        const QueryValues *query_values = nullptr
     );
 
     /**
@@ -416,7 +536,8 @@ public:
         const std::vector<GgmlTensorView> &v_tensors_per_layer,
         uint32_t dst_cell_offset,
         uint32_t stream_idx,
-        SlotRestoreResult *out_result
+        SlotRestoreResult *out_result,
+        const QueryValues *query_values = nullptr
     );
 
     /**
@@ -455,12 +576,22 @@ private:
         }
     };
 
+    /** Position of `layer_idx` in `value_layers_`, or -1. */
+    int32_t value_layer_slot(uint32_t layer_idx) const noexcept;
+
     LlamaHookConfig cfg_;
     std::unordered_set<uint32_t> critical_layer_set_;
+    std::vector<uint32_t> value_layers_;
     GgmlKvBridge bridge_;
 
     mutable std::mutex index_mu_;
     std::unordered_map<Hash128, ByteEngramScorer, Hash128KeyHasher> engram_by_ns_;
+    std::unordered_map<Hash128, ValueBlockIndex, Hash128KeyHasher> value_index_by_ns_;
+
+    /* values of `value_layers_` captured for the next commit: [slot][block] -> rows, token-major */
+    mutable std::mutex staged_mu_;
+    std::vector<std::map<uint32_t, std::vector<float>>> staged_values_;
+    uint32_t staged_block_tokens_ = 0u;
 
     mutable std::mutex slot_mu_;
     std::unordered_map<int32_t, ActiveSlotBias> active_slot_biases_;

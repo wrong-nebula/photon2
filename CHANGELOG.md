@@ -11,8 +11,13 @@ All notable changes to `photon2` (`IPC-PHOTON v1`) are documented in this file.
   - New `photon2-llama-e2e` driver ([`cpp/llama_e2e/`](cpp/llama_e2e/photon2_llama_e2e.cpp)), run on `stories15M-q4_0.gguf` (CPU and Metal): a restore of all blocks as raw cells gives mean KL 0.014 against the exact prefix, where no prefix gives 3.78. One small model only; no frontend flag and no benchmark yet.
 - **Needle question answering on a chat model ([`cpp/LLAMA_CPP_INTEGRATION.md`](cpp/LLAMA_CPP_INTEGRATION.md), section 4):**
   - New `photon2-llama-needle` driver with a document and question files ([`cpp/llama_e2e/data/`](cpp/llama_e2e/data/make_needle_doc.py)); `photon2_commit_prefix()` now passes the text of each leaf block to the evidence index.
-  - `Qwen2.5-0.5B-Instruct` (`q4_k_m`, Metal), 5,088-token prefix: restored in 294 cells it answers 8 of 8 questions asked in the words of the document (mean KL 0.018 against the exact prefix). Asked in other words, the block with the fact is picked for 5 of 8, and a fact in a block that was not picked is lost: pooled cells alone give the same result as no prefix.
-- **Verification:** `12/12` C++17 suites (new: restored cell layout), ASan/UBSan and TSan clean.
+  - `Qwen2.5-0.5B-Instruct` (`q4_k_m`, Metal), 5,088-token prefix: restored in 294 cells, with blocks picked by shared terms, it answers 8 of 8 questions asked in the words of the document (mean KL 0.018 against the exact prefix). Asked in other words, the block with the fact is picked for 5 of 8, and a fact in a block that was not picked is lost: pooled cells alone give the same result as no prefix.
+- **Block selection by value similarity ([`cpp/LLAMA_CPP_INTEGRATION.md`](cpp/LLAMA_CPP_INTEGRATION.md), Hook C and section 4):**
+  - At commit, the V rows of every `value_layer_stride`-th layer (default 4) go into a per-namespace `ValueBlockIndex` (F16, kept in RAM: 1,537 bytes per token on `Qwen2.5-0.5B-Instruct`). At restore the question is first decoded on its own (`llama_context::photon2_query_values()`), and the `value_top_k` blocks (default 4) whose values are closest to the question's are restored raw, besides the `top_k` blocks that share terms with it.
+  - `Qwen2.5-0.5B-Instruct` (`q4_k_m`, Metal), 45 facts asked in other words over two invented documents: the block with the fact is picked for 35 instead of 14, and 14 answers are right instead of 7 (20 with every block raw, 17 with the exact prefix). It costs 64 to 224 more cells and 29 to 39 ms of question decode per restore.
+  - New question sets: the 17 other facts of the station document, and a clinic document with 20 facts, each asked in the document's words and in other words.
+  - `plan_prefix_restore()` and `restore_prefix_for_slot()` take optional `QueryValues`; new `EvidenceSelectionOptions::value_top_k`, `LlamaHookConfig::value_layer_stride`, `SlotRestoreResult::value_hits`.
+- **Verification:** `13/13` C++17 suites (new: restored cell layout, block selection by value similarity), ASan/UBSan and TSan clean.
 
 ## [0.2.0] - 2026-12-08
 

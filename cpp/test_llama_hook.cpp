@@ -1187,6 +1187,245 @@ bool test_restored_cell_layout() {
     return true;
 }
 
+
+/* ---------- Test 7: Block Selection by Value Similarity ---------- */
+
+/* token-major rows [t][h * head_dim + d] -> the [h][t][d] block layout of the KV helpers */
+std::vector<float> rows_to_head_major(const std::vector<float> &rows, uint32_t n_tokens, uint32_t n_heads,
+                                      uint32_t head_dim) {
+    std::vector<float> out(rows.size());
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                out[(static_cast<size_t>(h) * n_tokens + t) * head_dim + d] =
+                    rows[(static_cast<size_t>(t) * n_heads + h) * head_dim + d];
+            }
+        }
+    }
+    return out;
+}
+
+bool test_value_similarity_selection() {
+    constexpr uint32_t n_layers = 4u;
+    constexpr uint32_t h_kv = 2u;
+    constexpr uint32_t head_dim = 16u;
+    constexpr uint32_t row_dim = h_kv * head_dim;
+    constexpr uint32_t leaf_tok = 32u;
+    constexpr uint32_t n_blocks = 8u;
+    constexpr uint32_t n_cached = n_blocks * leaf_tok;
+    constexpr uint32_t n_prompt = n_cached + 12u;
+    constexpr uint32_t kv_size = 320u;
+    constexpr uint32_t n_q = 4u;
+    constexpr uint32_t q_cell = 40u;
+
+    photon2::LlamaHookConfig hcfg{};
+    hcfg.cache_cfg = photon2::default_cache_config();
+    hcfg.cache_cfg.min_prefix_tokens = 64u;
+    hcfg.cache_cfg.trailing_window = 8u;
+    hcfg.cache_cfg.leaf_block_tokens = leaf_tok;
+    hcfg.cache_cfg.super_block_tokens = 128u;
+    hcfg.cache_cfg.k8v4_group_size = 32u;
+    hcfg.shape = {n_layers, h_kv, head_dim, 10000.0f};
+    hcfg.kv_dtype = photon2::GgmlKvDtype::F16;
+    hcfg.retrieval.top_k = 1u;
+    hcfg.retrieval.value_top_k = 1u;
+    hcfg.retrieval.pin_sink_block = true;
+    hcfg.retrieval.expand_right_neighbor = true;
+    hcfg.value_layer_stride = 2u;
+
+    photon2::LlamaPhoton2Hook hook(hcfg);
+    CHECK_TRUE(hook.is_ready(), "hook should initialize cleanly");
+    CHECK_TRUE(hook.value_layers() == std::vector<uint32_t>({1u, 3u}),
+               "stride 2 keeps every 2nd layer from layer 1");
+    {
+        photon2::LlamaHookConfig c = hcfg;
+        c.value_layer_stride = 0u;
+        CHECK_TRUE(photon2::LlamaPhoton2Hook(c).value_layers().empty(), "stride 0 keeps no layer");
+        c.value_layer_stride = 16u;
+        CHECK_TRUE(photon2::LlamaPhoton2Hook(c).value_layers() == std::vector<uint32_t>({2u}),
+                   "a model with fewer layers than the stride keeps its middle layer");
+    }
+
+    /* Values: noise, except that in the kept layers three tokens of block 5 carry three
+       directions that the query carries as well, and one token of block 2 carries one of them */
+    std::vector<std::vector<float>> values(n_layers);
+    std::vector<std::vector<float>> concepts(n_layers);
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        values[l] = make_synthetic(static_cast<size_t>(n_cached) * row_dim, 8100u + l, 1.0f);
+        concepts[l] = make_synthetic(3u * row_dim, 8200u + l, 4.0f);
+        if (l == 1u || l == 3u) {
+            for (uint32_t j = 0; j < 3u; ++j) {
+                for (uint32_t d = 0; d < row_dim; ++d) {
+                    values[l][(5u * leaf_tok + 7u + j) * row_dim + d] += concepts[l][j * row_dim + d];
+                }
+            }
+            for (uint32_t d = 0; d < row_dim; ++d) {
+                values[l][(2u * leaf_tok + 3u) * row_dim + d] += concepts[l][d];
+            }
+        }
+    }
+
+    std::vector<PaddedGgmlBuffer> k_bufs, v_bufs;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        k_bufs.emplace_back(photon2::GgmlKvDtype::F16, row_dim, kv_size, 1, 16u, 0u);
+        v_bufs.emplace_back(photon2::GgmlKvDtype::F16, row_dim, kv_size, 1, 16u, 0u);
+    }
+    const size_t blk_elems = static_cast<size_t>(leaf_tok) * row_dim;
+    auto capture_blocks = [&](uint32_t n_capture) -> bool {
+        for (uint32_t b = 0; b < n_capture; ++b) {
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                const auto k = make_synthetic(blk_elems, 8300u + b * 17u + l, 1.0f);
+                const std::vector<float> rows(values[l].begin() + b * blk_elems,
+                                              values[l].begin() + (b + 1u) * blk_elems);
+                const auto v = rows_to_head_major(rows, leaf_tok, h_kv, head_dim);
+                if (photon2::ggml_write_kv_slots(k_bufs[l].view, h_kv, head_dim, b * leaf_tok, leaf_tok, 0u,
+                                                 hcfg.k_layout, k.data()) != P2_OK ||
+                    photon2::ggml_write_kv_slots(v_bufs[l].view, h_kv, head_dim, b * leaf_tok, leaf_tok, 0u,
+                                                 hcfg.v_layout, v.data()) != P2_OK ||
+                    hook.capture_kv_cache_block(l, b, k_bufs[l].view, v_bufs[l].view, b * leaf_tok,
+                                                leaf_tok, 0u) != P2_OK) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    CHECK_TRUE(capture_blocks(n_blocks), "capture failed");
+
+    std::vector<int32_t> tokens(n_prompt);
+    for (uint32_t i = 0; i < n_prompt; ++i) tokens[i] = 500 + static_cast<int32_t>(i * 7u);
+    std::vector<std::string> block_texts(n_blocks, "Routine telemetry log entry without alerts.");
+    block_texts[2] = "The unlock phrase of the north gate is kept by the watch.";
+    const photon2::Hash128 ns = photon2::make_namespace_hash("value-selection", "v1");
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_prompt, &block_texts) == P2_OK,
+               "commit_evaluated_prefix failed");
+    const size_t index_bytes = 2u * n_cached * row_dim * sizeof(uint16_t) + 2u * 2u * row_dim * sizeof(float);
+    CHECK_TRUE(hook.value_index_bytes() == index_bytes,
+               "the index holds the F16 values of 2 layers and their per-dimension statistics");
+    CHECK_TRUE(hook.has_value_index(ns) && !hook.has_value_index(photon2::make_namespace_hash("other", "v1")),
+               "only the committed namespace has an index");
+
+    /* The query, decoded on its own: the three directions and one unrelated token, all shifted by
+       an offset that the prefix does not have */
+    std::vector<std::vector<float>> q_rows(n_layers);
+    photon2::QueryValues qv;
+    for (uint32_t l : hook.value_layers()) {
+        const auto offset = make_synthetic(row_dim, 8400u + l, 3.0f);
+        q_rows[l] = make_synthetic(static_cast<size_t>(n_q) * row_dim, 8500u + l, 0.3f);
+        for (uint32_t i = 0; i < n_q; ++i) {
+            for (uint32_t d = 0; d < row_dim; ++d) {
+                q_rows[l][i * row_dim + d] += offset[d] + (i < 3u ? concepts[l][i * row_dim + d] : 0.0f);
+            }
+        }
+        const auto v = rows_to_head_major(q_rows[l], n_q, h_kv, head_dim);
+        CHECK_TRUE(photon2::ggml_write_kv_slots(v_bufs[l].view, h_kv, head_dim, q_cell, n_q, 0u,
+                                                hcfg.v_layout, v.data()) == P2_OK,
+                   "write query V failed");
+        /* in two steps, as a runtime does when the cells of the query are not contiguous */
+        CHECK_TRUE(hook.capture_query_values(l, v_bufs[l].view, q_cell, 1u, 0u, &qv) == P2_OK &&
+                       hook.capture_query_values(l, v_bufs[l].view, q_cell + 1u, n_q - 1u, 0u, &qv) == P2_OK,
+                   "capture_query_values failed");
+    }
+    CHECK_TRUE(hook.capture_query_values(0u, v_bufs[0].view, q_cell, n_q, 0u, &qv) == P2_ERR_INVALID_ARG,
+               "layer 0 is not kept, so it has no query values");
+    CHECK_TRUE(qv.per_layer.size() == 2u, "one entry per kept layer");
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const uint32_t l = hook.value_layers()[i];
+        CHECK_TRUE(qv.per_layer[i].size() == static_cast<size_t>(n_q) * row_dim, "one row per query token");
+        float max_err = 0.0f;
+        for (size_t e = 0; e < qv.per_layer[i].size(); ++e) {
+            max_err = std::max(max_err, std::fabs(qv.per_layer[i][e] - q_rows[l][e]));
+        }
+        CHECK_TRUE(max_err < 0.02f, "query rows come back token-major, heads one after the other");
+    }
+
+    /* Selection: block 2 by shared terms, block 5 by value similarity, both with their neighbour */
+    const std::string query_text = "What is the unlock phrase?";
+    photon2::SlotRestoreResult res{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt, query_text, nullptr, 0u, &res, &qv) == P2_OK &&
+                   res.hit,
+               "plan_prefix_restore failed");
+    CHECK_TRUE(res.value_hits.size() == 1u && res.value_hits[0].block_index == 5u && res.value_hits[0].score > 0.0,
+               "the block with the query's directions is the value hit");
+    CHECK_TRUE(res.full_promoted_blocks == std::vector<uint32_t>({0u, 2u, 3u, 5u, 6u}),
+               "sink, shared-terms hit 2 and value hit 5, each with its right neighbour");
+    std::vector<photon2::RestoredCell> cells;
+    CHECK_TRUE(hook.restored_cell_layout(res, tokens.data(), n_prompt, &cells) == P2_OK &&
+                   cells.size() == res.per_layer_kv_slots[0],
+               "restored_cell_layout failed");
+
+    photon2::SlotRestoreResult res_plain{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt, query_text, nullptr, 0u, &res_plain) == P2_OK &&
+                   res_plain.hit && res_plain.value_hits.empty() &&
+                   res_plain.full_promoted_blocks == std::vector<uint32_t>({0u, 2u, 3u}),
+               "without query values only the blocks picked by shared terms are restored raw");
+
+    photon2::EvidenceSelectionOptions opts = hcfg.retrieval;
+    opts.value_top_k = 0u;
+    hook.set_retrieval_options(opts);
+    photon2::SlotRestoreResult res_off{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt, query_text, nullptr, 0u, &res_off, &qv) == P2_OK &&
+                   res_off.value_hits.empty() && res_off.full_promoted_blocks == res_plain.full_promoted_blocks,
+               "value_top_k 0 turns the selection by value similarity off");
+    opts.value_top_k = 1u;
+    opts.top_k = 0u;
+    hook.set_retrieval_options(opts);
+    photon2::SlotRestoreResult res_value_only{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt, query_text, nullptr, 0u, &res_value_only, &qv) ==
+                       P2_OK &&
+                   res_value_only.full_promoted_blocks == std::vector<uint32_t>({0u, 5u, 6u}) &&
+                   res_value_only.light_promoted_blocks == std::vector<uint32_t>({0u, 5u}),
+               "with no block picked by shared terms, the light tier gets the best value hit");
+
+    /* The index itself: blocks are appended, the ones it holds keep their values, another shape
+       replaces it */
+    photon2::ValueBlockIndex idx;
+    std::vector<std::vector<float>> kept = {values[1], values[3]};
+    idx.set_blocks(leaf_tok, row_dim, 3u, kept);
+    CHECK_TRUE(idx.num_blocks() == 3u && idx.num_layers() == 2u, "3 blocks of 2 layers");
+    std::vector<std::vector<float>> noise = {make_synthetic(values[1].size(), 8600u, 1.0f),
+                                             make_synthetic(values[3].size(), 8601u, 1.0f)};
+    std::copy(kept[0].begin() + 3u * blk_elems, kept[0].end(), noise[0].begin() + 3u * blk_elems);
+    std::copy(kept[1].begin() + 3u * blk_elems, kept[1].end(), noise[1].begin() + 3u * blk_elems);
+    idx.set_blocks(leaf_tok, row_dim, n_blocks, noise);
+    CHECK_TRUE(idx.num_blocks() == n_blocks, "the 5 blocks past the first 3 are appended");
+    std::vector<double> scores = idx.score_blocks(qv, n_blocks);
+    CHECK_TRUE(scores.size() == n_blocks &&
+                   std::max_element(scores.begin(), scores.end()) - scores.begin() == 5,
+               "block 5 scores highest");
+    CHECK_TRUE(scores[2] > 0.0, "block 2 kept its first values, which share one direction with the query");
+    CHECK_TRUE(idx.score_blocks(qv, 5u).size() == 5u, "only the blocks below the limit are scored");
+    const size_t bytes_before = idx.memory_bytes();
+    idx.set_blocks(leaf_tok, row_dim, 4u, noise);
+    CHECK_TRUE(idx.num_blocks() == n_blocks && idx.memory_bytes() == bytes_before &&
+                   idx.score_blocks(qv, n_blocks) == scores,
+               "blocks the index holds are not overwritten");
+    photon2::QueryValues one_layer;
+    one_layer.per_layer = {qv.per_layer[0]};
+    CHECK_TRUE(idx.score_blocks(one_layer, n_blocks).empty(), "a query with other layers does not fit");
+    idx.set_blocks(leaf_tok, row_dim / 2u, 2u, kept);
+    CHECK_TRUE(idx.num_blocks() == 2u, "values of another width replace the index");
+    idx.clear();
+    CHECK_TRUE(idx.num_blocks() == 0u && idx.memory_bytes() == 0u && idx.score_blocks(qv, n_blocks).empty(),
+               "a cleared index scores nothing");
+
+    /* Every commit consumes the staged values: a commit without a capture leaves the index alone,
+       and a capture of fewer blocks updates only those */
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_prompt, &block_texts) == P2_OK &&
+                   hook.value_index_bytes() == index_bytes,
+               "a commit without staged values keeps the index");
+    CHECK_TRUE(capture_blocks(4u), "capture failed");
+    hook.clear_staged_blocks();
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_prompt, &block_texts) == P2_OK &&
+                   hook.value_index_bytes() == index_bytes,
+               "clear_staged_blocks drops the staged values too");
+
+    std::cout << "[PASS] Test 7: block selection by value similarity (layers 1 and 3 kept, " << index_bytes
+              << " index bytes; value hit block 5 score " << std::fixed << std::setprecision(2)
+              << res.value_hits[0].score << ", blocks restored raw 0 2 3 5 6)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1198,11 +1437,12 @@ int main() {
     if (!test_concurrent_multislot_hook_safety()) ok = false;
     if (!test_llama_hook_k4v4_kvlinc_ssd_savings_and_fidelity()) ok = false;
     if (!test_restored_cell_layout()) ok = false;
+    if (!test_value_similarity_selection()) ok = false;
 
     if (!ok || g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
         return 1;
     }
-    std::cout << "ALL 6 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
+    std::cout << "ALL 7 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
     return 0;
 }

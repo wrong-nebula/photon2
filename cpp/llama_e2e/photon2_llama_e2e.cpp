@@ -296,6 +296,7 @@ int main(int argc, char **argv) {
         const photon2::EvidenceSelectionOptions saved = hook->config().retrieval;
         photon2::EvidenceSelectionOptions all = saved;
         all.top_k = n_blocks;
+        all.value_top_k = 0u; /* every block is picked anyway, and the query is the whole prompt */
         hook->set_retrieval_options(all);
 
         llama_memory_clear(mem, true);

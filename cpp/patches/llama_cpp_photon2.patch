@@ -52,7 +52,7 @@ index 426c487..d98e7ea 100644
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..044b604 100644
+index 4485e44..d73e526 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -14,6 +14,11 @@
@@ -67,7 +67,7 @@ index 4485e44..044b604 100644
  #include <algorithm>
  #include <cinttypes>
  #include <cmath>
-@@ -5125,6 +5130,319 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -5125,6 +5130,401 @@ int llama_context::decode(const llama_batch & batch_inp) {
      return decode(*compat.batch_ext);
  }
  
@@ -174,7 +174,8 @@ index 4485e44..044b604 100644
 +    std::vector<photon2::GgmlTensorView> k;
 +    std::vector<photon2::GgmlTensorView> v;
 +
-+    bool init(const llama_kv_cache & kv, uint32_t n_layers) {
++    // v_layers: view only the V storage of these layers
++    bool init(const llama_kv_cache & kv, uint32_t n_layers, const std::vector<uint32_t> * v_layers = nullptr) {
 +        k.resize(n_layers);
 +        v.resize(n_layers);
 +
@@ -182,6 +183,10 @@ index 4485e44..044b604 100644
 +
 +        for (uint32_t il = 0; il < n_layers; ++il) {
 +            for (const bool is_k : { true, false }) {
++                if (v_layers && (is_k || std::find(v_layers->begin(), v_layers->end(), il) == v_layers->end())) {
++                    continue;
++                }
++
 +                ggml_tensor * t = is_k ? kv.get_k_storage(il) : kv.get_v_storage(il);
 +
 +                void * data = t->data;
@@ -262,7 +267,7 @@ index 4485e44..044b604 100644
 +        cell_of_pos[pos] = i;
 +    }
 +
-+    photon2_hook->bridge().clear_staged_blocks();
++    photon2_hook->clear_staged_blocks();
 +
 +    photon2_kv_views views;
 +
@@ -285,7 +290,7 @@ index 4485e44..044b604 100644
 +        for (uint32_t il = 0; il < n_layers; ++il) {
 +            const p2_status_t st = photon2_hook->capture_kv_cache_block(il, b, views.k[il], views.v[il], c[0], block_size, stream);
 +            if (st != P2_OK) {
-+                photon2_hook->bridge().clear_staged_blocks();
++                photon2_hook->clear_staged_blocks();
 +                return st;
 +            }
 +        }
@@ -309,7 +314,7 @@ index 4485e44..044b604 100644
 +    const p2_status_t st = photon2_hook->commit_evaluated_prefix(ns_hash, tokens, n_tokens, &block_texts, &tip);
 +
 +    // drop the blocks that were captured past the end of the committed prefix
-+    photon2_hook->bridge().clear_staged_blocks();
++    photon2_hook->clear_staged_blocks();
 +
 +    if (st != P2_OK) {
 +        return st;
@@ -318,6 +323,68 @@ index 4485e44..044b604 100644
 +    *n_committed = photon2::radix_node_end_token(tip);
 +
 +    return P2_OK;
++}
++
++bool llama_context::photon2_query_values(
++                       llama_seq_id   seq_id,
++                  const llama_token * tokens,
++                           uint32_t   n_tokens,
++             photon2::QueryValues * out) {
++    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
++    if (!photon2_hook || !kv || !tokens || !out || n_tokens == 0 || seq_id < 0 || (uint32_t) seq_id >= kv->get_n_seq_max()) {
++        return false;
++    }
++
++    const auto & layers = photon2_hook->value_layers();
++    if (layers.empty()) {
++        return false;
++    }
++
++    n_tokens = std::min(n_tokens, cparams.n_batch);
++
++    // wait for pending computations that still use seq_id
++    synchronize();
++
++    kv->seq_rm(seq_id, -1, -1);
++
++    bool ok = true;
++    {
++        llama_batch_ext batch(this);
++        for (uint32_t i = 0; i < n_tokens && ok; ++i) {
++            const int32_t   idx = llama_batch_ext_add_token(&batch, seq_id, tokens[i]);
++            const llama_pos pos = (llama_pos) i;
++            ok = idx >= 0 && llama_batch_ext_set_pos(&batch, idx, &pos) &&
++                 llama_batch_ext_set_output_logits(&batch, idx, i + 1 == n_tokens);
++        }
++        ok = ok && decode(batch) == 0;
++    }
++
++    if (ok) {
++        synchronize();
++
++        // the cell of each position of the query
++        std::vector<int32_t> cell_of_pos(n_tokens, -1);
++        for (const auto & [pos, i] : kv->get_cells(seq_id).seq_pos_get(seq_id)) {
++            if (pos >= 0 && (uint32_t) pos < n_tokens) {
++                cell_of_pos[pos] = (int32_t) i;
++            }
++        }
++        ok = std::all_of(cell_of_pos.begin(), cell_of_pos.end(), [](int32_t c) { return c >= 0; });
++
++        photon2_kv_views views;
++        ok = ok && views.init(*kv, photon2_hook->config().shape.n_layers, &layers);
++
++        const uint32_t stream = kv->get_stream(seq_id);
++        for (const uint32_t il : layers) {
++            for (uint32_t p = 0; ok && p < n_tokens; ++p) {
++                ok = photon2_hook->capture_query_values(il, views.v[il], (uint32_t) cell_of_pos[p], 1, stream, out) == P2_OK;
++            }
++        }
++    }
++
++    kv->seq_rm(seq_id, -1, -1);
++
++    return ok;
 +}
 +
 +int32_t llama_context::photon2_restore_prefix(
@@ -334,8 +401,23 @@ index 4485e44..044b604 100644
 +        return P2_ERR_INVALID_ARG;
 +    }
 +
++    // the values (V) of the query decoded on its own, so that the blocks it asks about can be picked by
++    //   meaning as well as by shared terms - only on a hit, since the decode empties seq_id
++    photon2::QueryValues query_values;
++    if (query_tokens && n_query_tokens > 0 && photon2_hook->config().retrieval.value_top_k > 0 &&
++            photon2_hook->has_value_index(ns_hash)) {
++        p2_match_result_t match = {};
++        const p2_status_t mst = photon2_hook->bridge().match_prefix(
++                photon2_hook->effective_namespace_hash(ns_hash), tokens, n_tokens, &match);
++        if (mst == P2_OK && match.node != nullptr && match.matched_tokens > 0 &&
++                !photon2_query_values(seq_id, query_tokens, n_query_tokens, &query_values)) {
++            query_values.per_layer.clear();
++        }
++    }
++
 +    // the restored prefix, in host memory
-+    p2_status_t st = photon2_hook->plan_prefix_restore(ns_hash, tokens, n_tokens, query_text, query_tokens, n_query_tokens, out_res);
++    p2_status_t st = photon2_hook->plan_prefix_restore(ns_hash, tokens, n_tokens, query_text, query_tokens, n_query_tokens, out_res,
++            query_values.per_layer.empty() ? nullptr : &query_values);
 +    if (st != P2_OK || !out_res->hit) {
 +        return st;
 +    }
@@ -388,16 +470,17 @@ index 4485e44..044b604 100644
  
  int32_t llama_encode(
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe..0885294 100644
+index e7ababe..52ce1a9 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,15 @@
  #include <map>
  #include <vector>
  
 +#ifdef LLAMA_USE_PHOTON2
 +namespace photon2 {
 +struct LlamaHookConfig;
++struct QueryValues;
 +struct SlotRestoreResult;
 +class  LlamaPhoton2Hook;
 +}
@@ -406,7 +489,7 @@ index e7ababe..0885294 100644
  struct llama_model;
  class llama_batch_allocr;
  class llama_moe_cache;
-@@ -168,6 +176,50 @@ struct llama_context {
+@@ -168,6 +177,62 @@ struct llama_context {
      int encode(const llama_batch & batch_inp);
      int decode(const llama_batch & batch_inp);
  
@@ -439,6 +522,9 @@ index e7ababe..0885294 100644
 +    // replace seq_id with the longest prefix of tokens[0, n_tokens) that is in the photon2 cache:
 +    //   the leaf blocks picked for the query as raw cells, the other ones pooled into cells that carry
 +    //   a log(m) attention bias (see llama_kv_cell_ext::bias and llama_kv_cache::photon2_set_cells)
++    // blocks are picked by the terms they share with query_text and query_tokens, and by how alike
++    //   their values (V) are to those of query_tokens decoded on their own: on a hit, query_tokens are
++    //   first decoded in seq_id (see photon2_query_values), which overwrites the logits of the last decode
 +    // returns a p2_status_t, the outcome is in out_res:
 +    //   - out_res->hit: seq_id holds positions up to out_res->match.matched_tokens - 1, the caller
 +    //     decodes tokens[matched_tokens, n_tokens) at positions matched_tokens .. n_tokens - 1
@@ -452,12 +538,21 @@ index e7ababe..0885294 100644
 +                      const llama_token * query_tokens,
 +                               uint32_t   n_query_tokens,
 +            photon2::SlotRestoreResult * out_res);
++
++    // decode tokens[0, n_tokens) on their own at positions 0 .. n_tokens - 1 of seq_id and append their
++    //   values (V) in the layers that the photon2 evidence index keeps to out (see photon2::QueryValues)
++    // seq_id is empty afterwards, a query longer than n_batch is cut to n_batch tokens
++    bool photon2_query_values(
++                           llama_seq_id   seq_id,
++                      const llama_token * tokens,
++                               uint32_t   n_tokens,
++                 photon2::QueryValues * out);
 +#endif
 +
      //
      // state save/load
      //
-@@ -350,6 +402,10 @@ private:
+@@ -350,6 +415,10 @@ private:
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
  

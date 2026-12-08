@@ -1,4 +1,4 @@
-# question <TAB> expected answer <TAB> the sentence in needle_doc.txt that holds it
+# question <TAB> expected answer <TAB> the sentence of the document that holds it
 Which number opens the door of the low-temperature laboratory?	7314	The access code for the cryogenics lab is 7314.
 What powers the standby engine in the third bay?	B20	The backup generator in Bay 3 runs on the biodiesel blend B20.
 Which radio frequency should be used in a crisis?	156.425	The emergency channel of the station is 156.425 MHz.

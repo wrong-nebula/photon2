@@ -1,4 +1,4 @@
-# question <TAB> expected answer <TAB> the sentence in needle_doc.txt that holds it
+# question <TAB> expected answer <TAB> the sentence of the document that holds it
 What is the access code for the cryogenics lab?	7314	The access code for the cryogenics lab is 7314.
 Which fuel does the backup generator in Bay 3 run on?	B20	The backup generator in Bay 3 runs on the biodiesel blend B20.
 What is the frequency of the station's emergency channel?	156.425	The emergency channel of the station is 156.425 MHz.

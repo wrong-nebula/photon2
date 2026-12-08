@@ -767,12 +767,290 @@ void ByteEngramScorer::select_evidence_blocks(
     }
 }
 
+/* ---------- `ValueBlockIndex` Implementation ---------- */
+
+void ValueBlockIndex::clear() {
+    block_size_ = 0u;
+    row_dim_ = 0u;
+    n_rows_ = 0u;
+    rows_.clear();
+    mean_.clear();
+    inv_sd_.clear();
+}
+
+uint32_t ValueBlockIndex::num_blocks() const noexcept {
+    return block_size_ > 0u ? n_rows_ / block_size_ : 0u;
+}
+
+size_t ValueBlockIndex::memory_bytes() const noexcept {
+    size_t n = 0u;
+    for (const auto &r : rows_) n += r.size() * sizeof(uint16_t);
+    for (const auto &m : mean_) n += m.size() * sizeof(float);
+    for (const auto &v : inv_sd_) n += v.size() * sizeof(float);
+    return n;
+}
+
+void ValueBlockIndex::set_blocks(
+    uint32_t block_size,
+    uint32_t row_dim,
+    uint32_t n_blocks,
+    const std::vector<std::vector<float>> &values_per_layer
+) {
+    const size_t n_new_rows = static_cast<size_t>(n_blocks) * block_size;
+    if (block_size == 0u || row_dim == 0u || n_blocks == 0u || values_per_layer.empty()) {
+        return;
+    }
+    for (const auto &v : values_per_layer) {
+        if (v.size() < n_new_rows * row_dim) {
+            return;
+        }
+    }
+    if (block_size != block_size_ || row_dim != row_dim_ || values_per_layer.size() != rows_.size()) {
+        clear();
+        block_size_ = block_size;
+        row_dim_ = row_dim;
+        rows_.resize(values_per_layer.size());
+    }
+    if (n_new_rows <= n_rows_) {
+        return; /* no block the index does not hold yet */
+    }
+
+    /* the blocks past the ones the index holds are appended */
+    const size_t first_row = n_rows_;
+    n_rows_ = static_cast<uint32_t>(n_new_rows);
+    mean_.assign(rows_.size(), std::vector<float>(row_dim, 0.0f));
+    inv_sd_.assign(rows_.size(), std::vector<float>(row_dim, 0.0f));
+    for (size_t l = 0; l < rows_.size(); ++l) {
+        std::vector<uint16_t> &rows = rows_[l];
+        rows.resize(static_cast<size_t>(n_rows_) * row_dim);
+        fp32_to_fp16_buffer(values_per_layer[l].data() + first_row * row_dim, rows.data() + first_row * row_dim,
+                            (n_new_rows - first_row) * row_dim);
+
+        /* per-dimension mean and spread over every token the index holds */
+        std::vector<double> sum(row_dim, 0.0);
+        std::vector<double> sum_sq(row_dim, 0.0);
+        for (size_t t = 0; t < n_rows_; ++t) {
+            const uint16_t *row = rows.data() + t * row_dim;
+            for (uint32_t d = 0; d < row_dim; ++d) {
+                const double x = fp16_to_fp32(row[d]);
+                sum[d] += x;
+                sum_sq[d] += x * x;
+            }
+        }
+        for (uint32_t d = 0; d < row_dim; ++d) {
+            const double mean = sum[d] / n_rows_;
+            const double var = std::max(0.0, sum_sq[d] / n_rows_ - mean * mean);
+            mean_[l][d] = static_cast<float>(mean);
+            inv_sd_[l][d] = static_cast<float>(1.0 / (std::sqrt(var) + 1e-6));
+        }
+    }
+}
+
+namespace {
+
+/* F16 -> F32 without branches, so that loops over it vectorize; exact for zero, subnormal and
+   normal values (values are never Inf or NaN here) */
+inline float half_to_float(uint16_t h) noexcept {
+    const uint32_t magnitude = static_cast<uint32_t>(h & 0x7FFFu) << 13;
+    float f = 0.0f;
+    std::memcpy(&f, &magnitude, sizeof(f));
+    f *= 5.192296858534828e+33f; /* 2^112 moves the F16 exponent bias (15) to the F32 one (127) */
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    bits |= static_cast<uint32_t>(h & 0x8000u) << 16;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+}  // namespace
+
+std::vector<double> ValueBlockIndex::score_blocks(
+    const QueryValues &query,
+    uint32_t max_block_exclusive
+) const {
+    const uint32_t n_blocks = std::min(num_blocks(), max_block_exclusive);
+    const size_t n_layers = rows_.size();
+    if (n_blocks == 0u || n_layers == 0u || query.per_layer.size() != n_layers ||
+        query.per_layer[0].empty() || query.per_layer[0].size() % row_dim_ != 0u) {
+        return {};
+    }
+    const size_t n_q = query.per_layer[0].size() / row_dim_;
+    for (const auto &q : query.per_layer) {
+        if (q.size() != n_q * row_dim_) {
+            return {};
+        }
+    }
+    const size_t n_tok = static_cast<size_t>(n_blocks) * block_size_;
+    const uint32_t dim = row_dim_;
+
+    /* sim[i * n_tok + t]: cosine of query token i and prefix token t, summed over the layers */
+    std::vector<float> sim(n_q * n_tok, 0.0f);
+    std::vector<float> qn(n_q * dim);
+    constexpr size_t chunk = 256u;              /* prefix tokens per step, kept in cache */
+    std::vector<float> dt(static_cast<size_t>(dim) * chunk);  /* [dim][chunk] unit rows, transposed */
+    std::vector<float> row(dim);
+    for (size_t l = 0; l < n_layers; ++l) {
+        const float *mean = mean_[l].data();
+        const float *inv_sd = inv_sd_[l].data();
+        const std::vector<float> &qv = query.per_layer[l];
+
+        /* the query, centred by its own mean (by the prefix mean if it has one token) */
+        std::vector<float> q_mean(mean, mean + dim);
+        if (n_q >= 2u) {
+            std::fill(q_mean.begin(), q_mean.end(), 0.0f);
+            for (size_t i = 0; i < n_q; ++i) {
+                for (uint32_t d = 0; d < dim; ++d) q_mean[d] += qv[i * dim + d];
+            }
+            for (uint32_t d = 0; d < dim; ++d) q_mean[d] /= static_cast<float>(n_q);
+        }
+        for (size_t i = 0; i < n_q; ++i) {
+            float *q = qn.data() + i * dim;
+            double norm = 0.0;
+            for (uint32_t d = 0; d < dim; ++d) {
+                q[d] = (qv[i * dim + d] - q_mean[d]) * inv_sd[d];
+                norm += static_cast<double>(q[d]) * q[d];
+            }
+            const float inv = norm > 1e-24 ? static_cast<float>(1.0 / std::sqrt(norm)) : 0.0f;
+            for (uint32_t d = 0; d < dim; ++d) q[d] *= inv;
+        }
+
+        const uint16_t *rows = rows_[l].data();
+        for (size_t t0 = 0; t0 < n_tok; t0 += chunk) {
+            const size_t n_c = std::min(chunk, n_tok - t0);
+            /* the prefix tokens of this step: scaled, centred and normalised, one column each */
+            for (size_t c = 0; c < n_c; ++c) {
+                const uint16_t *src = rows + (t0 + c) * dim;
+                float norm = 0.0f;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    row[d] = (half_to_float(src[d]) - mean[d]) * inv_sd[d];
+                }
+                for (uint32_t d = 0; d < dim; ++d) norm += row[d] * row[d];
+                const float inv = norm > 1e-24f ? 1.0f / std::sqrt(norm) : 0.0f;
+                for (uint32_t d = 0; d < dim; ++d) dt[d * chunk + c] = row[d] * inv;
+            }
+            /* sim[i][t0 .. t0 + n_c) += sum_d q_i[d] * column_d: an axpy per dimension */
+            for (size_t i = 0; i < n_q; ++i) {
+                const float *q = qn.data() + i * dim;
+                float *out = sim.data() + i * n_tok + t0;
+                for (uint32_t d = 0; d < dim; ++d) {
+                    const float w = q[d];
+                    const float *col = dt.data() + static_cast<size_t>(d) * chunk;
+                    for (size_t c = 0; c < n_c; ++c) out[c] += w * col[c];
+                }
+            }
+        }
+    }
+
+    /* per query token: best match in each block, as a z-score over the blocks, positive part */
+    std::vector<double> scores(n_blocks, 0.0);
+    std::vector<double> best(n_blocks);
+    for (size_t i = 0; i < n_q; ++i) {
+        const float *s = sim.data() + i * n_tok;
+        double sum = 0.0;
+        double sum_sq = 0.0;
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            const float *blk = s + static_cast<size_t>(b) * block_size_;
+            best[b] = *std::max_element(blk, blk + block_size_) / static_cast<double>(n_layers);
+            sum += best[b];
+            sum_sq += best[b] * best[b];
+        }
+        const double mean = sum / n_blocks;
+        const double sd = std::sqrt(std::max(0.0, sum_sq / n_blocks - mean * mean));
+        if (sd < 1e-9) continue;
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            scores[b] += std::max(0.0, (best[b] - mean) / sd);
+        }
+    }
+    return scores;
+}
+
 /* ---------- `LlamaPhoton2Hook` Implementation ---------- */
 
 LlamaPhoton2Hook::LlamaPhoton2Hook(const LlamaHookConfig &config)
     : cfg_(config),
       critical_layer_set_(config.critical_layers.begin(), config.critical_layers.end()),
-      bridge_(config.cache_cfg, config.shape, config.kv_codec) {}
+      bridge_(config.cache_cfg, config.shape, config.kv_codec) {
+    const uint32_t stride = config.value_layer_stride;
+    const uint32_t n_layers = config.shape.n_layers;
+    if (stride > 0u && n_layers > 0u) {
+        for (uint32_t l = stride / 2u; l < n_layers; l += stride) {
+            value_layers_.push_back(l);
+        }
+        if (value_layers_.empty()) {
+            value_layers_.push_back(n_layers / 2u);
+        }
+    }
+    staged_values_.resize(value_layers_.size());
+}
+
+int32_t LlamaPhoton2Hook::value_layer_slot(uint32_t layer_idx) const noexcept {
+    for (size_t i = 0; i < value_layers_.size(); ++i) {
+        if (value_layers_[i] == layer_idx) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+void LlamaPhoton2Hook::clear_staged_blocks() {
+    bridge_.clear_staged_blocks();
+    std::lock_guard<std::mutex> lock(staged_mu_);
+    for (auto &m : staged_values_) {
+        m.clear();
+    }
+}
+
+p2_status_t LlamaPhoton2Hook::capture_query_values(
+    uint32_t layer_idx,
+    const GgmlTensorView &v_tensor,
+    uint32_t cell_offset,
+    uint32_t n_tokens,
+    uint32_t stream_idx,
+    QueryValues *query
+) const {
+    const int32_t slot = value_layer_slot(layer_idx);
+    if (slot < 0 || !query || n_tokens == 0u) {
+        return P2_ERR_INVALID_ARG;
+    }
+    std::vector<float> v_fp32;
+    const p2_status_t st = ggml_extract_kv_block(
+        v_tensor, cfg_.shape.n_heads_kv, cfg_.shape.head_dim,
+        cell_offset, n_tokens, stream_idx, cfg_.v_layout, &v_fp32);
+    if (st != P2_OK) {
+        return st;
+    }
+    /* [head][token][dim] -> one row per token, heads one after the other */
+    const uint32_t n_heads = cfg_.shape.n_heads_kv;
+    const uint32_t head_dim = cfg_.shape.head_dim;
+    query->per_layer.resize(value_layers_.size());
+    std::vector<float> &dst = query->per_layer[static_cast<size_t>(slot)];
+    const size_t base = dst.size();
+    dst.resize(base + static_cast<size_t>(n_tokens) * n_heads * head_dim);
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            std::memcpy(dst.data() + base + (static_cast<size_t>(t) * n_heads + h) * head_dim,
+                        v_fp32.data() + (static_cast<size_t>(h) * n_tokens + t) * head_dim,
+                        head_dim * sizeof(float));
+        }
+    }
+    return P2_OK;
+}
+
+bool LlamaPhoton2Hook::has_value_index(const Hash128 &namespace_hash) const {
+    const Hash128 eff_ns = effective_namespace_hash(namespace_hash);
+    std::lock_guard<std::mutex> lock(index_mu_);
+    const auto it = value_index_by_ns_.find(eff_ns);
+    return it != value_index_by_ns_.end() && it->second.num_blocks() > 0u;
+}
+
+size_t LlamaPhoton2Hook::value_index_bytes() const {
+    std::lock_guard<std::mutex> lock(index_mu_);
+    size_t n = 0u;
+    for (const auto &kv : value_index_by_ns_) {
+        n += kv.second.memory_bytes();
+    }
+    return n;
+}
 
 bool LlamaPhoton2Hook::is_critical_layer(uint32_t layer_idx) const noexcept {
     if (critical_layer_set_.empty()) {
@@ -829,7 +1107,30 @@ p2_status_t LlamaPhoton2Hook::capture_kv_cache_block(
         return vs;
     }
 
-    return bridge_.capture_ggml_block(layer_idx, block_index, k_fp32.data(), v_fp32.data(), n_tokens);
+    const p2_status_t cs =
+        bridge_.capture_ggml_block(layer_idx, block_index, k_fp32.data(), v_fp32.data(), n_tokens);
+    if (cs != P2_OK) {
+        return cs;
+    }
+
+    const int32_t slot = value_layer_slot(layer_idx);
+    if (slot >= 0) {
+        /* [head][token][dim] -> one row per token, heads one after the other */
+        const uint32_t n_heads = cfg_.shape.n_heads_kv;
+        const uint32_t head_dim = cfg_.shape.head_dim;
+        std::vector<float> rows(static_cast<size_t>(n_tokens) * n_heads * head_dim);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                std::memcpy(rows.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim,
+                            v_fp32.data() + (static_cast<size_t>(h) * n_tokens + t) * head_dim,
+                            head_dim * sizeof(float));
+            }
+        }
+        std::lock_guard<std::mutex> lock(staged_mu_);
+        staged_values_[static_cast<size_t>(slot)][block_index] = std::move(rows);
+        staged_block_tokens_ = n_tokens;
+    }
+    return P2_OK;
 }
 
 p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
@@ -840,6 +1141,17 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
     const p2_radix_node_t **out_tip_node
 ) {
     const Hash128 eff_ns = effective_namespace_hash(namespace_hash);
+
+    /* the values staged for the index by value similarity, which every commit consumes */
+    std::vector<std::map<uint32_t, std::vector<float>>> staged;
+    uint32_t staged_tokens = 0u;
+    {
+        std::lock_guard<std::mutex> lock(staged_mu_);
+        staged.swap(staged_values_);
+        staged_values_.resize(value_layers_.size());
+        staged_tokens = staged_block_tokens_;
+    }
+
     const p2_status_t st = bridge_.commit_prefix(eff_ns, token_ids, n_tokens, out_tip_node);
     if (st != P2_OK) {
         return st;
@@ -851,6 +1163,32 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
         return P2_OK;
     }
 
+    /* the leading blocks whose values were captured in every kept layer */
+    uint32_t n_value_blocks = 0u;
+    if (!staged.empty() && staged_tokens == block_size) {
+        while (n_value_blocks < n_blocks) {
+            bool all = true;
+            for (const auto &m : staged) {
+                all = all && m.find(n_value_blocks) != m.end();
+            }
+            if (!all) break;
+            ++n_value_blocks;
+        }
+    }
+    std::vector<std::vector<float>> values;
+    const uint32_t row_dim = cfg_.shape.n_heads_kv * cfg_.shape.head_dim;
+    if (n_value_blocks > 0u) {
+        values.resize(staged.size());
+        for (size_t l = 0; l < staged.size(); ++l) {
+            values[l].reserve(static_cast<size_t>(n_value_blocks) * block_size * row_dim);
+            for (uint32_t b = 0; b < n_value_blocks; ++b) {
+                const std::vector<float> &rows = staged[l].at(b);
+                values[l].insert(values[l].end(), rows.begin(), rows.end());
+            }
+        }
+        staged.clear();
+    }
+
     std::lock_guard<std::mutex> lock(index_mu_);
     ByteEngramScorer &scorer = engram_by_ns_[eff_ns];
     for (uint32_t b = 0; b < n_blocks; ++b) {
@@ -858,6 +1196,9 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
         if (block_texts && b < block_texts->size() && !(*block_texts)[b].empty()) {
             scorer.index_block_text(b, (*block_texts)[b]);
         }
+    }
+    if (n_value_blocks > 0u) {
+        value_index_by_ns_[eff_ns].set_blocks(block_size, row_dim, n_value_blocks, values);
     }
     return P2_OK;
 }
@@ -869,7 +1210,8 @@ p2_status_t LlamaPhoton2Hook::plan_prefix_restore(
     const std::string &query_text,
     const int32_t *query_tokens,
     uint32_t n_query_tokens,
-    SlotRestoreResult *out_result
+    SlotRestoreResult *out_result,
+    const QueryValues *query_values
 ) {
     if (!bridge_.is_open() || !out_result) {
         return P2_ERR_INVALID_ARG;
@@ -916,6 +1258,46 @@ p2_status_t LlamaPhoton2Hook::plan_prefix_restore(
         } else if (cfg_.retrieval.pin_sink_block && matched_blocks > 0u) {
             full_blocks = {0u};
             light_blocks = {0u};
+        }
+
+        /* 2b. Blocks picked by value similarity, added with their right neighbours */
+        const auto vit = value_index_by_ns_.find(eff_ns);
+        if (query_values && cfg_.retrieval.value_top_k > 0u && vit != value_index_by_ns_.end()) {
+            const std::vector<double> scores = vit->second.score_blocks(*query_values, matched_blocks);
+            std::vector<uint32_t> order;
+            for (uint32_t b = 0; b < scores.size(); ++b) {
+                /* the pinned sink block is restored anyway */
+                if (scores[b] > 0.0 && !(b == 0u && cfg_.retrieval.pin_sink_block)) {
+                    order.push_back(b);
+                }
+            }
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                if (scores[a] != scores[b]) return scores[a] > scores[b];
+                return a < b;
+            });
+            if (order.size() > cfg_.retrieval.value_top_k) {
+                order.resize(cfg_.retrieval.value_top_k);
+            }
+            std::set<uint32_t> full_set(full_blocks.begin(), full_blocks.end());
+            for (uint32_t b : order) {
+                EngramHit h{};
+                h.block_index = b;
+                h.score = scores[b];
+                h.stage1_score = scores[b];
+                out_result->value_hits.push_back(h);
+                full_set.insert(b);
+                if (cfg_.retrieval.expand_right_neighbor && b + 1u < matched_blocks) {
+                    full_set.insert(b + 1u);
+                }
+            }
+            full_blocks.assign(full_set.begin(), full_set.end());
+            /* the light tier gets the best value hit if no block was picked by shared terms */
+            const size_t n_sink = (cfg_.retrieval.pin_sink_block && matched_blocks > 0u) ? 1u : 0u;
+            if (!order.empty() && light_blocks.size() <= n_sink) {
+                std::set<uint32_t> light_set(light_blocks.begin(), light_blocks.end());
+                light_set.insert(order[0]);
+                light_blocks.assign(light_set.begin(), light_set.end());
+            }
         }
     }
 
@@ -1128,7 +1510,8 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     const std::vector<GgmlTensorView> &v_tensors_per_layer,
     uint32_t dst_cell_offset,
     uint32_t stream_idx,
-    SlotRestoreResult *out_result
+    SlotRestoreResult *out_result,
+    const QueryValues *query_values
 ) {
     if (!bridge_.is_open() || !out_result ||
         k_tensors_per_layer.size() != cfg_.shape.n_layers ||
@@ -1139,7 +1522,7 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     /* 1-3. Radix match, evidence discovery and tiered restore into host buffers */
     const p2_status_t p_st = plan_prefix_restore(
         namespace_hash, prompt_tokens, n_prompt_tokens,
-        query_text, query_tokens, n_query_tokens, out_result);
+        query_text, query_tokens, n_query_tokens, out_result, query_values);
     if (p_st != P2_OK || !out_result->hit) {
         return p_st;
     }
