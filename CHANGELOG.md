@@ -2,6 +2,15 @@
 
 All notable changes to `photon2` (`IPC-PHOTON v1`) are documented in this file.
 
+## [Unreleased]
+
+- **`llama.cpp` patch restores a prefix that decoding uses ([`cpp/`](cpp/LLAMA_CPP_INTEGRATION.md)):**
+  - `llama_context::photon2_commit_prefix()` captures a decoded prompt from the KV cache; `photon2_restore_prefix()` writes a cached prefix back and registers its cells in `llama_kv_cells` (`llama_kv_cache::photon2_set_cells()`), so the next decode continues at `matched_tokens`.
+  - The `log(m)` bias of a pooled cell is stored in the cell (`llama_kv_cell_ext::bias`) and written into the attention mask where upstream writes 0. This replaces the per-sequence bias table of the earlier patch, which skipped `kv_rows` masks and could apply a stale bias to a reused cell.
+  - `LlamaPhoton2Hook` gains `plan_prefix_restore()`, `restored_cell_layout()`, `write_restored_kv()` and `set_retrieval_options()`; `restore_prefix_for_slot()` is unchanged for callers.
+  - New `photon2-llama-e2e` driver ([`cpp/llama_e2e/`](cpp/llama_e2e/photon2_llama_e2e.cpp)), run on `stories15M-q4_0.gguf` (CPU and Metal): a restore of all blocks as raw cells gives mean KL 0.014 against the exact prefix, where no prefix gives 3.78. One small model only; no frontend flag and no benchmark yet.
+- **Verification:** `12/12` C++17 suites (new: restored cell layout), ASan/UBSan and TSan clean.
+
 ## [0.2.0] - 2026-12-08
 
 Tier 2 KV Codec ABI v1.1 (Signed-FWHT Lloyd-Max `k8v4_fwht_v` & KVLinC `k4v4_kvlinc` in C11, Python, and C++17 `llama.cpp`), CUDA Tensor Core warm-path acceleration, and systems/precision hardening.

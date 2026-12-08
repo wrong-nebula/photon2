@@ -33,23 +33,26 @@ index c461e14..c3fdfa7 100644
  # build the library
  #
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487..67fb45d 100644
+index 426c487..d98e7ea 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -72,6 +72,11 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+@@ -72,6 +72,14 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
  find_package(Threads REQUIRED)
  target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
  
 +if (LLAMA_PHOTON2)
 +    target_link_libraries(llama PRIVATE photon2::ggml)
 +    target_compile_definitions(llama PRIVATE LLAMA_USE_PHOTON2=1)
++
++    # end-to-end check against a real model, built on request only: --target photon2-llama-e2e
++    add_subdirectory(../third_party/photon2/cpp/llama_e2e ${CMAKE_BINARY_DIR}/photon2_e2e_build)
 +endif()
 +
  if (BUILD_SHARED_LIBS)
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..f221c76 100644
+index 4485e44..a42f34c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -14,6 +14,11 @@
@@ -64,7 +67,7 @@ index 4485e44..f221c76 100644
  #include <algorithm>
  #include <cinttypes>
  #include <cmath>
-@@ -5125,6 +5130,183 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -5125,6 +5130,306 @@ int llama_context::decode(const llama_batch & batch_inp) {
      return decode(*compat.batch_ext);
  }
  
@@ -82,6 +85,12 @@ index 4485e44..f221c76 100644
 +    }
 +
 +    const auto & hparams = model.hparams;
++
++    // a cell of a restored prefix has one position, and a pooled one has no distance to the query and no token
++    if (hparams.n_pos_per_embd() > 1 || hparams.use_alibi || hparams.ple_n_heads > 0) {
++        LLAMA_LOG_WARN("%s: models with multiple positions per token, ALiBi or per-layer token embeddings are not supported\n", __func__);
++        return false;
++    }
 +
 +    const auto layer_ids = kv->get_layer_ids();
 +    if (layer_ids.empty()) {
@@ -128,6 +137,12 @@ index 4485e44..f221c76 100644
 +        return false;
 +    }
 +
++    // the KV cache holds the keys after RoPE
++    if (cfg_in.cache_cfg.rope_layout != P2_ROPE_POST) {
++        LLAMA_LOG_WARN("%s: only Post-RoPE keys (P2_ROPE_POST) are supported\n", __func__);
++        return false;
++    }
++
 +    photon2::LlamaHookConfig cfg = cfg_in;
 +
 +    cfg.shape.n_layers   = (uint32_t) layer_ids.size();
@@ -144,7 +159,6 @@ index 4485e44..f221c76 100644
 +        return false;
 +    }
 +
-+    kv->set_photon2_hook(hook.get());
 +    photon2_hook = std::move(hook);
 +
 +    return true;
@@ -154,20 +168,143 @@ index 4485e44..f221c76 100644
 +    return photon2_hook.get();
 +}
 +
-+// view of a K or V storage tensor of the KV cache, over `data`
-+static bool photon2_kv_view(const ggml_tensor * t, bool trans, void * data, photon2::GgmlTensorView & view) {
-+    if (!photon2::ggml_tensor_to_view(t, &view, data)) {
-+        return false;
++// host views of the K and V storage of all layers of a KV cache
++// tensors in host buffers are viewed in place, the others through a host copy
++struct photon2_kv_views {
++    std::vector<photon2::GgmlTensorView> k;
++    std::vector<photon2::GgmlTensorView> v;
++
++    bool init(const llama_kv_cache & kv, uint32_t n_layers) {
++        k.resize(n_layers);
++        v.resize(n_layers);
++
++        copies.reserve(2*n_layers);
++
++        for (uint32_t il = 0; il < n_layers; ++il) {
++            for (const bool is_k : { true, false }) {
++                ggml_tensor * t = is_k ? kv.get_k_storage(il) : kv.get_v_storage(il);
++
++                void * data = t->data;
++                if (!ggml_backend_buffer_is_host(t->buffer)) {
++                    // TODO: copy only the cells that are read or written
++                    copies.push_back({ t, std::vector<uint8_t>(ggml_nbytes(t)) });
++                    data = copies.back().data.data();
++                    ggml_backend_tensor_get(t, data, 0, ggml_nbytes(t));
++                }
++
++                auto & view = is_k ? k[il] : v[il];
++                if (!photon2::ggml_tensor_to_view(t, &view, data)) {
++                    return false;
++                }
++
++                if (!is_k && kv.get_v_trans()) {
++                    // the transposed V cache is allocated as [n_embd_v_gqa, kv_size, n_stream]
++                    //   and addressed as [kv_size, n_embd_v_gqa, n_stream] - see llama_kv_cache::get_v
++                    std::swap(view.ne[0], view.ne[1]);
++                    view.nb[1] = view.nb[0]*view.ne[0];
++                }
++            }
++        }
++
++        return true;
 +    }
 +
-+    if (trans) {
-+        // the transposed V cache is allocated as [n_embd_v_gqa, kv_size, n_stream]
-+        //   and addressed as [kv_size, n_embd_v_gqa, n_stream] - see llama_kv_cache::get_v
-+        std::swap(view.ne[0], view.ne[1]);
-+        view.nb[1] = view.nb[0]*view.ne[0];
++    // write the host copies back to their tensors
++    void upload() const {
++        for (const auto & copy : copies) {
++            ggml_backend_tensor_set(copy.t, copy.data.data(), 0, copy.data.size());
++        }
 +    }
 +
-+    return true;
++private:
++    struct staged {
++        ggml_tensor * t;
++        std::vector<uint8_t> data;
++    };
++    std::vector<staged> copies;
++};
++
++int32_t llama_context::photon2_commit_prefix(
++                       llama_seq_id   seq_id,
++      const std::array<uint8_t, 16> & ns_hash,
++                  const llama_token * tokens,
++                           uint32_t   n_tokens,
++                           uint32_t * n_committed) {
++    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
++    if (!photon2_hook || !kv || !tokens || !n_committed || seq_id < 0 || (uint32_t) seq_id >= kv->get_n_seq_max()) {
++        return P2_ERR_INVALID_ARG;
++    }
++
++    *n_committed = 0;
++
++    // wait for pending computations that still write to the KV cache
++    synchronize();
++
++    const uint32_t n_layers   = photon2_hook->config().shape.n_layers;
++    const uint32_t stream     = kv->get_stream(seq_id);
++    const uint32_t block_size = photon2_hook->bridge().config().leaf_block_tokens;
++    const uint32_t n_blocks   = n_tokens/block_size;
++
++    // the cell of each position, -1 if the position cannot be captured
++    // only the cells that hold the K and V of exactly tokens[pos] at position pos qualify
++    const auto & cells = kv->get_cells(seq_id);
++
++    std::vector<int32_t> cell_of_pos(n_blocks*block_size, -1);
++    for (const auto & [pos, i] : cells.seq_pos_get(seq_id)) {
++        if (pos < 0 || (size_t) pos >= cell_of_pos.size()) {
++            continue;
++        }
++        const auto & ext = cells.ext_get(i);
++        if (cell_of_pos[pos] != -1 || ext.bias != 0.0f || ext.tok != tokens[pos] || cells.get_shift(i) != 0) {
++            cell_of_pos[pos] = -2; // a repeated position, a pooled cell, another token or a pending K shift
++            continue;
++        }
++        cell_of_pos[pos] = i;
++    }
++
++    photon2_hook->bridge().clear_staged_blocks();
++
++    photon2_kv_views views;
++
++    // capture the blocks whose cells are contiguous, the commit below stops at the first block it does not have
++    for (uint32_t b = 0; b < n_blocks; ++b) {
++        const int32_t * c = cell_of_pos.data() + (size_t) b*block_size;
++
++        bool ok = c[0] >= 0;
++        for (uint32_t t = 1; t < block_size && ok; ++t) {
++            ok = c[t] == c[0] + (int32_t) t;
++        }
++        if (!ok) {
++            continue;
++        }
++
++        if (views.k.empty() && !views.init(*kv, n_layers)) {
++            return P2_ERR_INVALID_ARG;
++        }
++
++        for (uint32_t il = 0; il < n_layers; ++il) {
++            const p2_status_t st = photon2_hook->capture_kv_cache_block(il, b, views.k[il], views.v[il], c[0], block_size, stream);
++            if (st != P2_OK) {
++                photon2_hook->bridge().clear_staged_blocks();
++                return st;
++            }
++        }
++    }
++
++    const p2_radix_node_t * tip = nullptr;
++
++    const p2_status_t st = photon2_hook->commit_evaluated_prefix(ns_hash, tokens, n_tokens, nullptr, &tip);
++
++    // drop the blocks that were captured past the end of the committed prefix
++    photon2_hook->bridge().clear_staged_blocks();
++
++    if (st != P2_OK) {
++        return st;
++    }
++
++    *n_committed = photon2::radix_node_end_token(tip);
++
++    return P2_OK;
 +}
 +
 +int32_t llama_context::photon2_restore_prefix(
@@ -178,67 +315,56 @@ index 4485e44..f221c76 100644
 +                  const std::string & query_text,
 +                  const llama_token * query_tokens,
 +                           uint32_t   n_query_tokens,
-+                           uint32_t   dst_cell_offset,
 +        photon2::SlotRestoreResult * out_res) {
 +    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
-+    if (!photon2_hook || !kv || !out_res || seq_id < 0 || (uint32_t) seq_id >= kv->get_n_seq_max()) {
++    if (!photon2_hook || !kv || !tokens || !out_res || seq_id < 0 || (uint32_t) seq_id >= kv->get_n_seq_max()) {
 +        return P2_ERR_INVALID_ARG;
++    }
++
++    // the restored prefix, in host memory
++    p2_status_t st = photon2_hook->plan_prefix_restore(ns_hash, tokens, n_tokens, query_text, query_tokens, n_query_tokens, out_res);
++    if (st != P2_OK || !out_res->hit) {
++        return st;
++    }
++
++    // the position, token and log(m) bias of each cell of it
++    std::vector<photon2::RestoredCell> layout;
++    st = photon2_hook->restored_cell_layout(*out_res, tokens, n_tokens, &layout);
++    if (st != P2_OK) {
++        out_res->hit = false;
++        return st;
++    }
++
++    std::vector<llama_kv_cache::photon2_cell> cells_new;
++    cells_new.reserve(layout.size());
++    for (const auto & c : layout) {
++        cells_new.push_back({ c.pos, c.token, c.log_mass_bias });
 +    }
 +
 +    // wait for pending computations that still write to the KV cache
 +    synchronize();
 +
-+    const uint32_t n_layers = photon2_hook->config().shape.n_layers;
-+    const uint32_t stream   = kv->get_stream(seq_id);
-+    const bool     v_trans  = kv->get_v_trans();
-+
-+    // tensors in host buffers are written in place, the others go through a host copy
-+    struct staged {
-+        ggml_tensor * t;
-+        std::vector<uint8_t> data;
-+    };
-+    std::vector<staged> copies;
-+    copies.reserve(2*n_layers);
-+
-+    std::vector<photon2::GgmlTensorView> k_views(n_layers), v_views(n_layers);
-+
-+    for (uint32_t il = 0; il < n_layers; ++il) {
-+        for (const bool is_k : { true, false }) {
-+            ggml_tensor * t = is_k ? kv->get_k_storage(il) : kv->get_v_storage(il);
-+
-+            void * data = t->data;
-+            if (!ggml_backend_buffer_is_host(t->buffer)) {
-+                copies.push_back({ t, std::vector<uint8_t>(ggml_nbytes(t)) });
-+                data = copies.back().data.data();
-+                ggml_backend_tensor_get(t, data, 0, ggml_nbytes(t));
-+            }
-+
-+            if (!photon2_kv_view(t, !is_k && v_trans, data, is_k ? k_views[il] : v_views[il])) {
-+                return P2_ERR_INVALID_ARG;
-+            }
-+        }
++    // from here on the sequence is replaced
++    const int32_t head = kv->photon2_set_cells(seq_id, cells_new);
++    if (head < 0) {
++        out_res->hit = false;
++        return P2_ERR_OUT_OF_MEMORY;
 +    }
 +
-+    const p2_status_t st = photon2_hook->restore_prefix_for_slot(
-+        seq_id,
-+        ns_hash,
-+        tokens,
-+        n_tokens,
-+        query_text,
-+        query_tokens,
-+        n_query_tokens,
-+        k_views,
-+        v_views,
-+        dst_cell_offset,
-+        stream,
-+        out_res);
-+    if (st != P2_OK || !out_res->hit) {
++    photon2_kv_views views;
++
++    st = views.init(*kv, photon2_hook->config().shape.n_layers) ? P2_OK : P2_ERR_INVALID_ARG;
++    if (st == P2_OK) {
++        st = photon2_hook->write_restored_kv(*out_res, views.k, views.v, (uint32_t) head, kv->get_stream(seq_id));
++    }
++    if (st != P2_OK) {
++        // no cell may point at K and V that were not written
++        kv->seq_rm(seq_id, -1, -1);
++        out_res->hit = false;
 +        return st;
 +    }
 +
-+    for (const auto & copy : copies) {
-+        ggml_backend_tensor_set(copy.t, copy.data.data(), 0, copy.data.size());
-+    }
++    views.upload();
 +
 +    return P2_OK;
 +}
@@ -249,7 +375,7 @@ index 4485e44..f221c76 100644
  
  int32_t llama_encode(
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe..38d861a 100644
+index e7ababe..0885294 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -16,6 +16,14 @@
@@ -267,7 +393,7 @@ index e7ababe..38d861a 100644
  struct llama_model;
  class llama_batch_allocr;
  class llama_moe_cache;
-@@ -168,6 +176,35 @@ struct llama_context {
+@@ -168,6 +176,50 @@ struct llama_context {
      int encode(const llama_batch & batch_inp);
      int decode(const llama_batch & batch_inp);
  
@@ -276,18 +402,34 @@ index e7ababe..38d861a 100644
 +    // IPC-PHOTON v1 (third_party/photon2)
 +    //
 +
-+    // attach a photon2 hook to the memory of this context
++    // attach a photon2 cache to this context
 +    // the K/V shape, type and layout in cfg are filled in from the model and the KV cache
 +    // fails unless the memory is a single llama_kv_cache that stores unrotated F16 or F32 K and V
-+    //   with the same shape in every layer, and cfg does not ask for per-layer retrieval tiering
++    //   with the same shape in every layer, the model has one position per token, no ALiBi and no
++    //   per-layer token embeddings (PLE), and cfg asks for Post-RoPE keys and no per-layer retrieval tiering
 +    bool init_photon2_cache(const photon2::LlamaHookConfig & cfg);
 +
 +    photon2::LlamaPhoton2Hook * get_photon2_hook() const;
 +
-+    // write the cached prefix of a prompt into the K/V storage of seq_id, starting at cell dst_cell_offset,
-+    //   and register the log(m) bias that llama_kv_cache::set_input_attn_mask adds for the sequence
-+    // returns a p2_status_t, the outcome is in out_res
-+    // TODO: the cells are not marked as used in llama_kv_cells yet, so nothing attends to them
++    // store the K and V of the complete leaf blocks of tokens[0, n_tokens) in the photon2 cache
++    // seq_id has to hold exactly these tokens at positions 0 .. n_tokens - 1, as left by decoding them
++    // blocks are taken up to the first one that is not in the photon2 cache yet and whose cells are
++    //   not contiguous or were not computed by this context (pooled cells of a restored prefix)
++    // returns a p2_status_t, *n_committed is the length of the prefix that is in the photon2 cache now
++    int32_t photon2_commit_prefix(
++                           llama_seq_id   seq_id,
++          const std::array<uint8_t, 16> & ns_hash,
++                      const llama_token * tokens,
++                               uint32_t   n_tokens,
++                               uint32_t * n_committed);
++
++    // replace seq_id with the longest prefix of tokens[0, n_tokens) that is in the photon2 cache:
++    //   the leaf blocks picked for the query as raw cells, the other ones pooled into cells that carry
++    //   a log(m) attention bias (see llama_kv_cell_ext::bias and llama_kv_cache::photon2_set_cells)
++    // returns a p2_status_t, the outcome is in out_res:
++    //   - out_res->hit: seq_id holds positions up to out_res->match.matched_tokens - 1, the caller
++    //     decodes tokens[matched_tokens, n_tokens) at positions matched_tokens .. n_tokens - 1
++    //   - otherwise: seq_id is unchanged on a miss, and empty if the restore failed half way
 +    int32_t photon2_restore_prefix(
 +                           llama_seq_id   seq_id,
 +          const std::array<uint8_t, 16> & ns_hash,
@@ -296,14 +438,13 @@ index e7ababe..38d861a 100644
 +                      const std::string & query_text,
 +                      const llama_token * query_tokens,
 +                               uint32_t   n_query_tokens,
-+                               uint32_t   dst_cell_offset,
 +            photon2::SlotRestoreResult * out_res);
 +#endif
 +
      //
      // state save/load
      //
-@@ -350,6 +387,10 @@ private:
+@@ -350,6 +402,10 @@ private:
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
  
@@ -315,21 +456,25 @@ index e7ababe..38d861a 100644
      buffer_view<float> logits = {nullptr, 0};
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 80742ed..1bacf42 100644
+index 80742ed..203f08d 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -5,6 +5,10 @@
- #include "llama-model.h"
- #include "llama-context.h"
+@@ -14,6 +14,14 @@
+ #include <stdexcept>
+ #include <unordered_map>
  
 +#ifdef LLAMA_USE_PHOTON2
-+#include "llama_photon2_hook.hpp"
++// the photon2 bias of a cell is not saved, which keeps the state format of a build without photon2
++static const size_t n_bytes_cell_ext = offsetof(llama_kv_cell_ext, bias);
++static_assert(n_bytes_cell_ext + sizeof(float) == sizeof(llama_kv_cell_ext), "the bias has to be the last member");
++#else
++static const size_t n_bytes_cell_ext = sizeof(llama_kv_cell_ext);
 +#endif
 +
- #include <algorithm>
- #include <cassert>
- #include <cmath>
-@@ -1301,6 +1305,14 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+ static bool ggml_is_power_of_2(int n) {
+     return (n & (n - 1)) == 0;
+ }
+@@ -1301,6 +1309,78 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
      return layers[ikv].k;
  }
  
@@ -339,77 +484,130 @@ index 80742ed..1bacf42 100644
 +
 +    return layers[ikv].v;
 +}
++
++int32_t llama_kv_cache::photon2_set_cells(llama_seq_id seq_id, const std::vector<photon2_cell> & cells_new) {
++    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
++    if (other) {
++        return -1;
++    }
++
++    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
++
++    const uint32_t n = cells_new.size();
++
++    auto & cells = v_cells[seq_to_stream[seq_id]];
++
++    // the restored prefix replaces the sequence, like state_read() of a single sequence
++    seq_rm(seq_id, -1, -1);
++
++    if (n == 0 || n > cells.size() || hparams.n_pos_per_embd() > 1) {
++        return -1;
++    }
++
++    llama_batch_allocr balloc(hparams.n_pos_per_embd());
++
++    llama_ubatch ubatch = balloc.ubatch_reserve(n, 1);
++
++    ubatch.seq_id_unq[0] = seq_id;
++
++    for (uint32_t i = 0; i < n; ++i) {
++        ubatch.token[i]    = cells_new[i].tok;
++        ubatch.pos[i]      = cells_new[i].pos;
++        ubatch.n_seq_id[i] = 1;
++        ubatch.seq_id[i]   = &seq_id;
++    }
++
++    // contiguous, since the caller writes the K and V data as one block
++    const auto sinfo = find_slot(ubatch, true);
++    if (sinfo.empty()) {
++        LLAMA_LOG_WARN("%s: failed to find %u contiguous cells in the kv cache\n", __func__, n);
++        return -1;
++    }
++
++    // a cell that find_slot() took from another sequence (SWA) would purge positions here, which a restore must not do
++    GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.is_contiguous());
++    for (uint32_t i = 0; i < n; ++i) {
++        if (!cells.is_empty(sinfo.idxs[0][i])) {
++            LLAMA_LOG_WARN("%s: cell %u is not free\n", __func__, sinfo.idxs[0][i]);
++            return -1;
++        }
++    }
++
++    apply_ubatch(sinfo, ubatch);
++
++    for (uint32_t i = 0; i < n; ++i) {
++        const uint32_t idx = sinfo.idxs[0][i];
++
++        GGML_ASSERT(cells.pos_get(idx) == cells_new[i].pos);
++        GGML_ASSERT(cells.seq_has(idx, seq_id));
++
++        llama_kv_cell_ext ext = cells.ext_get(idx);
++        ext.bias = cells_new[i].bias;
++        cells.ext_set(idx, ext);
++    }
++
++    return (int32_t) sinfo.head();
++}
 +#endif
 +
  const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
-@@ -1989,6 +2001,49 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
-         //const int64_t t_end = ggml_time_us();
- 
-         //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
-+
+@@ -1870,6 +1950,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                 } else {
+                     data[idst + c] = mask_keep;
 +#ifdef LLAMA_USE_PHOTON2
-+        // add the log(m) mass bias of the pooled cells that photon2 restored for a sequence to the columns its mask keeps
-+        // note: the mask is shared by all layers, so the bias of layer 0 stands for all of them
-+        if (photon2_hook != nullptr && n_tokens > 0) {
-+            if (rows) {
-+                // the bias is addressed by cell, and here the columns are not the cells
-+                static bool warned = false;
-+                for (uint32_t i = 0; i < n_tokens && !warned; ++i) {
-+                    if (photon2_hook->active_slot_kv_count(ubatch->seq_id[i][0], 0) > 0) {
-+                        LLAMA_LOG_WARN("%s: photon2 log(m) bias is not applied to masks with cell rows\n", __func__);
-+                        warned = true;
++                    // the pooled cells that photon2 restored carry log(m), all other cells 0
++                    // note: this holds for both mask layouts (cells or kv_rows), and for all layers
++                    if (const float bias = cells.ext_get(j).bias; bias != 0.0f) {
++                        data[idst + c] = llama_cast<T>(bias);
 +                    }
-+                }
-+            } else {
-+                // row i of the mask is token i of the ubatch, for any number of streams
-+                photon2::GgmlTensorView mask_view{};
-+                mask_view.dtype = dst->type == GGML_TYPE_F16 ? photon2::GgmlKvDtype::F16 : photon2::GgmlKvDtype::F32;
-+                mask_view.ne[0] = n_kv;
-+                mask_view.ne[1] = n_tokens;
-+                mask_view.nb[0] = dst->nb[0];
-+                mask_view.nb[1] = dst->nb[1];
-+                mask_view.nb[2] = dst->nb[1]*n_tokens;
-+                mask_view.nb[3] = dst->nb[1]*n_tokens;
-+                mask_view.data  = dst->data;
-+
-+                // one call per run of tokens of the same sequence
-+                for (uint32_t i0 = 0; i0 < n_tokens; ) {
-+                    const llama_seq_id seq_id = ubatch->seq_id[i0][0];
-+
-+                    uint32_t i1 = i0 + 1;
-+                    while (i1 < n_tokens && ubatch->seq_id[i1][0] == seq_id) {
-+                        ++i1;
-+                    }
-+
-+                    // a sequence without a restored prefix is a no-op
-+                    (void) photon2_hook->inject_kq_mask_bias(seq_id, 0, mask_view, i1 - i0, i0);
-+
-+                    i0 = i1;
-+                }
-+            }
-+        }
 +#endif
-     }
- }
+                 }
+ 
+                 continue;
+@@ -2535,9 +2622,16 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+             io.write(&pos,      sizeof(pos));
+             io.write(&n_seq_id, sizeof(n_seq_id));
+ 
++#ifdef LLAMA_USE_PHOTON2
++            if (cells.ext_get(i).bias != 0.0f) {
++                // the state format has no room for the bias, and without it a pooled cell is attended as a single token
++                throw std::runtime_error("the kv cache holds pooled photon2 cells, which cannot be saved");
++            }
++#endif
++
+             if (has_cell_ext()) {
+                 const llama_kv_cell_ext ext = cells.ext_get(i);
+-                io.write(&ext, sizeof(ext));
++                io.write(&ext, n_bytes_cell_ext);
+             }
+ 
+             for (const auto & seq_id : seq_ids) {
+@@ -2687,7 +2781,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+ 
+             if (has_cell_ext()) {
+                 llama_kv_cell_ext ext;
+-                io.read(&ext, sizeof(ext));
++                io.read(&ext, n_bytes_cell_ext);
+ 
+                 if (hparams.n_pos_per_embd() > 1) {
+                     ubatch.pos[i + ubatch.n_tokens]   = ext.y;
+@@ -2793,7 +2887,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+ 
+             if (has_cell_ext()) {
+                 llama_kv_cell_ext ext;
+-                io.read(&ext, sizeof(ext));
++                io.read(&ext, n_bytes_cell_ext);
+                 cells.ext_set(i, ext);
+             }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e..d894513 100644
+index acff46e..3d37ef8 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -8,6 +8,10 @@
- #include <unordered_map>
- #include <vector>
- 
-+#ifdef LLAMA_USE_PHOTON2
-+namespace photon2 { class LlamaPhoton2Hook; }
-+#endif
-+
- struct llama_cparams;
- struct llama_hparams;
- struct llama_model;
-@@ -169,6 +173,14 @@ public:
+@@ -169,6 +169,24 @@ public:
      std::vector<uint32_t> get_layer_ids() const;
      ggml_tensor * get_k_storage(int32_t il) const;
  
@@ -417,21 +615,47 @@ index acff46e..d894513 100644
 +    ggml_tensor * get_v_storage(int32_t il) const;
 +    bool          get_v_trans() const { return v_trans; }
 +
-+    // the hook is owned by the llama_context, see llama_context::init_photon2_cache
-+    void set_photon2_hook(photon2::LlamaPhoton2Hook * hook) { photon2_hook = hook; }
++    // one cell of a prefix restored by photon2, see photon2::RestoredCell
++    struct photon2_cell {
++        llama_pos   pos;
++        llama_token tok;  // LLAMA_TOKEN_NULL for a pooled cell
++        float       bias; // log(m) for a cell that stands for m pooled tokens, 0 otherwise
++    };
++
++    // replace the cells of seq_id with contiguous cells for a prefix restored by photon2, in the given order
++    // the bias of a cell is added to the attention mask of every token that attends to it
++    // return the index of the first cell, or -1 if the cells do not fit (the sequence is left empty)
++    // the K and V data of the cells has to be written by the caller
++    int32_t photon2_set_cells(llama_seq_id seq_id, const std::vector<photon2_cell> & cells_new);
 +#endif
 +
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
      // The stream holding seq_id's cells.
-@@ -295,6 +307,10 @@ private:
- 
-     bool v_trans = true;  // the value tensor is transposed
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 1187cc7..5ab52d8 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -51,6 +51,12 @@ struct llama_kv_cell_ext {
+     // use case: n-gram embeddings hash
+     llama_token tok = LLAMA_TOKEN_NULL;
  
 +#ifdef LLAMA_USE_PHOTON2
-+    photon2::LlamaPhoton2Hook * photon2_hook = nullptr;
++    // additive attention bias of the cell: log(m) for a cell that stands for m pooled tokens, 0 otherwise
++    // it lives here so that it is cleared, copied and shared together with the cell
++    float bias = 0.0f;
 +#endif
 +
-     const uint32_t n_seq_max = 1;
-     const uint32_t n_stream  = 1;
+     // return true if the current 2D spatial position is greater than other
+     bool is_2d_gt(llama_pos ox, llama_pos oy) const {
+         return (y > oy) || (y == oy && x > ox);
+@@ -583,6 +589,9 @@ public:
+             seq[i].reset();
+             pos[i] = -1;
+             shift[i] = 0;
++#ifdef LLAMA_USE_PHOTON2
++            ext[i].reset(); // an embedding ubatch does not overwrite the ext, and the bias must not outlive the cell
++#endif
+ 
+             used.erase(i);
  

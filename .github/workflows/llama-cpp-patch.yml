@@ -1,7 +1,9 @@
 name: llama.cpp patch check
 
-# Verifies that cpp/patches/llama_cpp_photon2.patch applies to ggml-org/llama.cpp
-# and that the patched `llama` target compiles with -DLLAMA_PHOTON2=ON.
+# Verifies that cpp/patches/llama_cpp_photon2.patch applies to ggml-org/llama.cpp,
+# that the patched `llama` target compiles with -DLLAMA_PHOTON2=ON, and that a
+# prefix committed to the photon2 cache is restored and used by decoding
+# (cpp/llama_e2e, on a 19 MB test model, CPU backend).
 #
 # Pushes and pull requests check the commit pinned in
 # cpp/patches/LLAMA_CPP_COMMIT, which is the commit the patch was generated
@@ -85,3 +87,30 @@ jobs:
           # an unpatched tree also builds with the option set, so check the hook is really in
           nm -DC "$RUNNER_TEMP/llama-build/bin/libllama.so" > "$RUNNER_TEMP/libllama.syms"
           grep -q 'llama_context::init_photon2_cache' "$RUNNER_TEMP/libllama.syms"
+
+      - name: Cache the test model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/stories15M-q4_0.gguf
+          key: stories15M-q4_0-66967fbece6dbe97
+
+      - name: Download the test model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stories15M-q4_0.gguf" \
+            https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+
+      # commit a decoded prompt, restore it, decode the trailing tokens and compare the logits:
+      # with flash attention, with the kv_rows mask (unified KV cache) and with the transposed V cache
+      - name: Restore a committed prefix end to end
+        run: |
+          echo "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  $RUNNER_TEMP/stories15M-q4_0.gguf" \
+            | sha256sum -c -
+          cmake --build "$RUNNER_TEMP/llama-build" --target photon2-llama-e2e --parallel "$(nproc)"
+          for args in "" "--kv-unified" "--flash off"; do
+            echo "::group::photon2-llama-e2e $args"
+            # shellcheck disable=SC2086
+            "$RUNNER_TEMP/llama-build/bin/photon2-llama-e2e" -m "$RUNNER_TEMP/stories15M-q4_0.gguf" $args
+            echo "::endgroup::"
+          done

@@ -1978,6 +1978,11 @@ uint32_t scratchpad_promoted_block_count(const p2_scratchpad_t *scratchpad) noex
     return static_cast<uint32_t>(scratchpad->promoted_blocks.size());
 }
 
+uint32_t radix_node_end_token(const p2_radix_node_t *node) noexcept {
+    /* `end_token` is immutable once the node is linked into the radix tree */
+    return node ? node->end_token : 0u;
+}
+
 /* ---------- `photon2::GgmlKvBridge` Implementation ---------- */
 
 GgmlKvBridge::GgmlKvBridge(

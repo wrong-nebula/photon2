@@ -781,6 +781,12 @@ bool LlamaPhoton2Hook::is_critical_layer(uint32_t layer_idx) const noexcept {
     return critical_layer_set_.find(layer_idx) != critical_layer_set_.end();
 }
 
+void LlamaPhoton2Hook::set_retrieval_options(const EvidenceSelectionOptions &opts) {
+    /* `plan_prefix_restore` reads the options under the same lock */
+    std::lock_guard<std::mutex> lock(index_mu_);
+    cfg_.retrieval = opts;
+}
+
 Hash128 LlamaPhoton2Hook::effective_namespace_hash(const Hash128 &base_namespace_hash) const {
     if (cfg_.runtime_profile_id.empty()) {
         return base_namespace_hash;
@@ -856,23 +862,16 @@ p2_status_t LlamaPhoton2Hook::commit_evaluated_prefix(
     return P2_OK;
 }
 
-p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
-    int32_t seq_id,
+p2_status_t LlamaPhoton2Hook::plan_prefix_restore(
     const Hash128 &namespace_hash,
     const int32_t *prompt_tokens,
     uint32_t n_prompt_tokens,
     const std::string &query_text,
     const int32_t *query_tokens,
     uint32_t n_query_tokens,
-    const std::vector<GgmlTensorView> &k_tensors_per_layer,
-    const std::vector<GgmlTensorView> &v_tensors_per_layer,
-    uint32_t dst_cell_offset,
-    uint32_t stream_idx,
     SlotRestoreResult *out_result
 ) {
-    if (!bridge_.is_open() || !out_result ||
-        k_tensors_per_layer.size() != cfg_.shape.n_layers ||
-        v_tensors_per_layer.size() != cfg_.shape.n_layers) {
+    if (!bridge_.is_open() || !out_result) {
         return P2_ERR_INVALID_ARG;
     }
 
@@ -939,11 +938,13 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
     if (r_st != P2_OK) {
         return r_st;
     }
-
-    /* 5. Write restored Semigroup background + promoted raw KV into strided GGML tensors */
-    ActiveSlotBias slot_bias{};
-    slot_bias.cell_offset = dst_cell_offset;
-    slot_bias.bias_per_layer.resize(n_layers);
+    if (restored.match.node == nullptr || restored.layers.size() != n_layers) {
+        /* The prefix was evicted between the two lookups: report a miss */
+        out_result->hit = false;
+        out_result->match = restored.match;
+        out_result->telemetry = restored.telemetry;
+        return P2_OK;
+    }
 
     out_result->per_layer_kv_slots.resize(n_layers, 0u);
     out_result->per_layer_conserved_mass.resize(n_layers, 0.0);
@@ -953,6 +954,140 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
 
     for (uint32_t l = 0; l < n_layers; ++l) {
         const LayerRestoredKv &layer_kv = restored.layers[l];
+
+        double layer_mass = static_cast<double>(layer_kv.n_promoted_tokens);
+        for (const SemigroupSlot &slot : layer_kv.background_slots) {
+            layer_mass += static_cast<double>(slot.mass);
+        }
+
+        out_result->per_layer_kv_slots[l] = layer_kv.total_kv_slots;
+        out_result->per_layer_conserved_mass[l] = layer_mass;
+        total_slots_used += layer_kv.total_kv_slots;
+        max_layer_slots = std::max(max_layer_slots, layer_kv.total_kv_slots);
+    }
+
+    const uint64_t uniform_full = static_cast<uint64_t>(max_layer_slots) * n_layers;
+    out_result->hit = true;
+    out_result->match = restored.match;
+    out_result->telemetry = restored.telemetry;
+    out_result->evidence_hits = std::move(hits);
+    out_result->full_promoted_blocks = std::move(full_blocks);
+    out_result->light_promoted_blocks = std::move(light_blocks);
+    out_result->total_kv_slots_used = total_slots_used;
+    out_result->uniform_full_kv_slots = uniform_full;
+    out_result->kv_slot_reduction_ratio =
+        (uniform_full > 0u)
+            ? (1.0 - static_cast<double>(total_slots_used) / static_cast<double>(uniform_full))
+            : 0.0;
+    out_result->restored_ctx = std::move(restored);
+    return P2_OK;
+}
+
+p2_status_t LlamaPhoton2Hook::restored_cell_layout(
+    const SlotRestoreResult &result,
+    const int32_t *prompt_tokens,
+    uint32_t n_prompt_tokens,
+    std::vector<RestoredCell> *out_cells
+) const {
+    if (!out_cells || !prompt_tokens || !result.hit || result.restored_ctx.layers.empty()) {
+        return P2_ERR_INVALID_ARG;
+    }
+    out_cells->clear();
+
+    const uint32_t block_size = bridge_.config().leaf_block_tokens;
+    const uint32_t matched_tokens = result.match.matched_tokens;
+    if (block_size == 0u || matched_tokens == 0u || matched_tokens > n_prompt_tokens ||
+        (matched_tokens % block_size) != 0u) {
+        return P2_ERR_INVALID_ARG;
+    }
+
+    /* One set of cells serves all layers, so they have to restore the same slots */
+    const LayerRestoredKv &ref = result.restored_ctx.layers.front();
+    for (const LayerRestoredKv &layer_kv : result.restored_ctx.layers) {
+        if (layer_kv.n_background_slots != ref.n_background_slots ||
+            layer_kv.promoted_block_indices != ref.promoted_block_indices ||
+            layer_kv.background_slots.size() != ref.background_slots.size()) {
+            return P2_ERR_INVALID_ARG;
+        }
+        for (size_t s = 0; s < ref.background_slots.size(); ++s) {
+            if (layer_kv.background_slots[s].block_indices != ref.background_slots[s].block_indices) {
+                return P2_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (ref.attn_log_mass_bias.size() != ref.total_kv_slots ||
+        ref.background_slots.size() != ref.n_background_slots) {
+        return P2_ERR_INTEGRITY;
+    }
+
+    out_cells->reserve(ref.total_kv_slots);
+    uint64_t covered_tokens = 0u;
+    int64_t max_pos = -1;
+
+    /* Pooled background slots: the last position of the highest block they stand for */
+    for (uint32_t s = 0; s < ref.n_background_slots; ++s) {
+        const SemigroupSlot &slot = ref.background_slots[s];
+        if (slot.block_indices.empty()) {
+            return P2_ERR_INTEGRITY;
+        }
+        const uint32_t last_block =
+            *std::max_element(slot.block_indices.begin(), slot.block_indices.end());
+        const uint64_t end_token = (static_cast<uint64_t>(last_block) + 1u) * block_size;
+        if (end_token > matched_tokens) {
+            return P2_ERR_INTEGRITY;
+        }
+        RestoredCell cell{};
+        cell.pos = static_cast<int32_t>(end_token - 1u);
+        cell.token = -1;
+        cell.log_mass_bias = ref.attn_log_mass_bias[s];
+        cell.n_tokens = static_cast<uint32_t>(slot.block_indices.size()) * block_size;
+        covered_tokens += cell.n_tokens;
+        max_pos = std::max<int64_t>(max_pos, cell.pos);
+        out_cells->push_back(cell);
+    }
+
+    /* Promoted raw tokens: the position they were captured at */
+    for (uint32_t blk : ref.promoted_block_indices) {
+        const uint64_t start_token = static_cast<uint64_t>(blk) * block_size;
+        if (start_token + block_size > matched_tokens) {
+            return P2_ERR_INTEGRITY;
+        }
+        for (uint32_t t = 0; t < block_size; ++t) {
+            RestoredCell cell{};
+            cell.pos = static_cast<int32_t>(start_token + t);
+            cell.token = prompt_tokens[start_token + t];
+            cell.log_mass_bias = 0.0f;
+            cell.n_tokens = 1u;
+            max_pos = std::max<int64_t>(max_pos, cell.pos);
+            out_cells->push_back(cell);
+        }
+        covered_tokens += block_size;
+    }
+
+    /* Every matched token is in exactly one cell, and the prefix ends at matched_tokens - 1 */
+    if (out_cells->size() != ref.total_kv_slots || covered_tokens != matched_tokens ||
+        max_pos != static_cast<int64_t>(matched_tokens) - 1) {
+        out_cells->clear();
+        return P2_ERR_INTEGRITY;
+    }
+    return P2_OK;
+}
+
+p2_status_t LlamaPhoton2Hook::write_restored_kv(
+    const SlotRestoreResult &result,
+    const std::vector<GgmlTensorView> &k_tensors_per_layer,
+    const std::vector<GgmlTensorView> &v_tensors_per_layer,
+    uint32_t dst_cell_offset,
+    uint32_t stream_idx
+) const {
+    const uint32_t n_layers = cfg_.shape.n_layers;
+    if (!result.hit || result.restored_ctx.layers.size() != n_layers ||
+        k_tensors_per_layer.size() != n_layers || v_tensors_per_layer.size() != n_layers) {
+        return P2_ERR_INVALID_ARG;
+    }
+
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        const LayerRestoredKv &layer_kv = result.restored_ctx.layers[l];
         const p2_status_t kw_st = ggml_write_kv_slots(
             k_tensors_per_layer[l],
             cfg_.shape.n_heads_kv,
@@ -977,40 +1112,57 @@ p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
         if (vw_st != P2_OK) {
             return vw_st;
         }
+    }
+    return P2_OK;
+}
 
-        double layer_mass = static_cast<double>(layer_kv.n_promoted_tokens);
-        for (const SemigroupSlot &slot : layer_kv.background_slots) {
-            layer_mass += static_cast<double>(slot.mass);
-        }
-
-        out_result->per_layer_kv_slots[l] = layer_kv.total_kv_slots;
-        out_result->per_layer_conserved_mass[l] = layer_mass;
-        total_slots_used += layer_kv.total_kv_slots;
-        max_layer_slots = std::max(max_layer_slots, layer_kv.total_kv_slots);
-
-        slot_bias.bias_per_layer[l] = layer_kv.attn_log_mass_bias;
+p2_status_t LlamaPhoton2Hook::restore_prefix_for_slot(
+    int32_t seq_id,
+    const Hash128 &namespace_hash,
+    const int32_t *prompt_tokens,
+    uint32_t n_prompt_tokens,
+    const std::string &query_text,
+    const int32_t *query_tokens,
+    uint32_t n_query_tokens,
+    const std::vector<GgmlTensorView> &k_tensors_per_layer,
+    const std::vector<GgmlTensorView> &v_tensors_per_layer,
+    uint32_t dst_cell_offset,
+    uint32_t stream_idx,
+    SlotRestoreResult *out_result
+) {
+    if (!bridge_.is_open() || !out_result ||
+        k_tensors_per_layer.size() != cfg_.shape.n_layers ||
+        v_tensors_per_layer.size() != cfg_.shape.n_layers) {
+        return P2_ERR_INVALID_ARG;
     }
 
-    /* 6. Register per-slot `log(m)` bias table for `llama_kv_cache::set_input_attn_mask` */
+    /* 1-3. Radix match, evidence discovery and tiered restore into host buffers */
+    const p2_status_t p_st = plan_prefix_restore(
+        namespace_hash, prompt_tokens, n_prompt_tokens,
+        query_text, query_tokens, n_query_tokens, out_result);
+    if (p_st != P2_OK || !out_result->hit) {
+        return p_st;
+    }
+
+    /* 4. Write restored Semigroup background + promoted raw KV into strided GGML tensors */
+    const p2_status_t w_st = write_restored_kv(
+        *out_result, k_tensors_per_layer, v_tensors_per_layer, dst_cell_offset, stream_idx);
+    if (w_st != P2_OK) {
+        out_result->hit = false;
+        return w_st;
+    }
+
+    /* 5. Register per-slot `log(m)` bias table for `inject_kq_mask_bias` */
+    ActiveSlotBias slot_bias{};
+    slot_bias.cell_offset = dst_cell_offset;
+    slot_bias.bias_per_layer.reserve(cfg_.shape.n_layers);
+    for (const LayerRestoredKv &layer_kv : out_result->restored_ctx.layers) {
+        slot_bias.bias_per_layer.push_back(layer_kv.attn_log_mass_bias);
+    }
     {
         std::lock_guard<std::mutex> lock(slot_mu_);
         active_slot_biases_[seq_id] = std::move(slot_bias);
     }
-
-    const uint64_t uniform_full = static_cast<uint64_t>(max_layer_slots) * n_layers;
-    out_result->hit = true;
-    out_result->match = restored.match;
-    out_result->telemetry = restored.telemetry;
-    out_result->evidence_hits = std::move(hits);
-    out_result->full_promoted_blocks = std::move(full_blocks);
-    out_result->light_promoted_blocks = std::move(light_blocks);
-    out_result->total_kv_slots_used = total_slots_used;
-    out_result->uniform_full_kv_slots = uniform_full;
-    out_result->kv_slot_reduction_ratio =
-        (uniform_full > 0u)
-            ? (1.0 - static_cast<double>(total_slots_used) / static_cast<double>(uniform_full))
-            : 0.0;
-    out_result->restored_ctx = std::move(restored);
     return P2_OK;
 }
 

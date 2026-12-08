@@ -113,7 +113,7 @@ if ! git -C "${LLAMA_DIR}" apply --check --3way "${PATCH_FILE}" 2>/dev/null; the
         echo "" >&2
         echo "[photon2] Note: upstream llama.cpp context lines shifted slightly relative to this patch." >&2
         echo "          Run: git -C \"${LLAMA_DIR}\" apply --reject --whitespace=fix \"${PATCH_FILE}\"" >&2
-        echo "          and consult ${PHOTON2_ROOT}/cpp/LLAMA_CPP_INTEGRATION.md for the 4 hook sites." >&2
+        echo "          and consult ${PHOTON2_ROOT}/cpp/LLAMA_CPP_INTEGRATION.md for the hook sites." >&2
         exit 1
     fi
 fi
@@ -147,7 +147,7 @@ cat <<EOF
 Next steps to build llama.cpp with IPC-PHOTON v1 enabled:
   cd "${LLAMA_DIR}"
   cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_PHOTON2=ON
-  cmake --build build --parallel
+  cmake --build build --parallel 4
   ctest --test-dir build/photon2_build --output-on-failure  # if PHOTON2_BUILD_TESTS=ON
 
 To revert:
