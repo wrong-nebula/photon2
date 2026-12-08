@@ -423,6 +423,12 @@ p2_status_t scratchpad_materialize_layers_tiered(
 /** Inspect number of raw blocks promoted in a `p2_scratchpad_t*`. */
 uint32_t scratchpad_promoted_block_count(const p2_scratchpad_t *scratchpad) noexcept;
 
+/**
+ * Number of prompt tokens a radix node covers from the start of its prefix, i.e. the
+ * length of the cached prefix that ends at this node. 0 for `nullptr`.
+ */
+uint32_t radix_node_end_token(const p2_radix_node_t *node) noexcept;
+
 }  // namespace photon2
 
 #endif /* PHOTON2_GGML_ADAPTER_HPP */

@@ -276,6 +276,28 @@ struct SlotRestoreResult {
 };
 
 /**
+ * Metadata of one KV cell of a restored prefix, in the order the cells are stored
+ * (`LayerRestoredKv`: pooled background slots first, then the promoted raw tokens).
+ * This is what a runtime needs to register the cell in its own bookkeeping
+ * (`llama_kv_cells` in `llama.cpp`).
+ */
+struct RestoredCell {
+    /**
+     * Sequence position of the cell.
+     *   - Raw token: the position it had when it was captured (its index in the prompt),
+     *     which is the position its Post-RoPE key is rotated to.
+     *   - Pooled slot: the position of the last token of the highest leaf block the slot
+     *     stands for. A causal mask then shows the slot only to queries that come after
+     *     every token it summarises, and the highest position of a restored prefix is
+     *     always `matched_tokens - 1`, so the next token goes to `matched_tokens`.
+     */
+    int32_t pos = 0;
+    int32_t token = -1;         /* Token id of a raw cell, -1 for a pooled slot */
+    float log_mass_bias = 0.0f; /* Additive attention bias: log(mass) pooled, 0 raw */
+    uint32_t n_tokens = 1u;     /* Number of prompt tokens the cell stands for */
+};
+
+/**
  * Thread-safe integration facade wired into `llama_context` and `llama_kv_cache`.
  *
  * Connects:
@@ -297,6 +319,9 @@ public:
     bool is_critical_layer(uint32_t layer_idx) const noexcept;
     Hash128 effective_namespace_hash(const Hash128 &base_namespace_hash) const;
     const LlamaHookConfig &config() const noexcept { return cfg_; }
+
+    /** Replace the evidence selection options (`config().retrieval`) for later restores. */
+    void set_retrieval_options(const EvidenceSelectionOptions &opts);
     GgmlKvBridge &bridge() noexcept { return bridge_; }
     const GgmlKvBridge &bridge() const noexcept { return bridge_; }
 
@@ -325,12 +350,59 @@ public:
     );
 
     /**
+     * Steps 1 to 3 of `restore_prefix_for_slot`: radix match, evidence discovery and the
+     * tiered Fork-on-Query restore into host buffers (`out_result->restored_ctx`).
+     * Writes no KV tensor and registers no bias, so the caller can size and place the
+     * cells first (`restored_cell_layout`) and then call `write_restored_kv`.
+     * `out_result->hit` is false on a miss.
+     */
+    p2_status_t plan_prefix_restore(
+        const Hash128 &namespace_hash,
+        const int32_t *prompt_tokens,
+        uint32_t n_prompt_tokens,
+        const std::string &query_text,
+        const int32_t *query_tokens,
+        uint32_t n_query_tokens,
+        SlotRestoreResult *out_result
+    );
+
+    /**
+     * Per-cell position, token and `log(m)` bias of a planned restore, in storage order.
+     * Requires every layer to restore the same slots (no `critical_layers`), since a
+     * runtime with one set of cells per sequence cannot express per-layer layouts;
+     * returns `P2_ERR_INVALID_ARG` otherwise. `prompt_tokens` is the prompt the restore
+     * was planned for.
+     */
+    p2_status_t restored_cell_layout(
+        const SlotRestoreResult &result,
+        const int32_t *prompt_tokens,
+        uint32_t n_prompt_tokens,
+        std::vector<RestoredCell> *out_cells
+    ) const;
+
+    /**
+     * Step 4 of `restore_prefix_for_slot`: stride-aware write of a planned restore into
+     * `k_tensors[l]` / `v_tensors[l]`, cells `[dst_cell_offset, dst_cell_offset + slots)`.
+     */
+    p2_status_t write_restored_kv(
+        const SlotRestoreResult &result,
+        const std::vector<GgmlTensorView> &k_tensors_per_layer,
+        const std::vector<GgmlTensorView> &v_tensors_per_layer,
+        uint32_t dst_cell_offset,
+        uint32_t stream_idx
+    ) const;
+
+    /**
      * End-to-end Fork-on-Query restore for one concurrent `llama_seq_id` slot:
      *   1. Left-aligned radix match enforcing `trailing_window` & `min_prefix_tokens`
      *   2. Zero-Python C++17 Byte-Engram evidence block discovery + sink + right-neighbor
      *   3. Layer-Selective Retrieval Tiering (`critical_layers`) single-pass NVMe restore
      *   4. Stride-aware write-back into `k_tensors[l]` / `v_tensors[l]` at `dst_cell_offset`
      *   5. Registration of per-layer `attn_log_mass_bias` for `inject_kq_mask_bias`
+     *
+     * This is `plan_prefix_restore` + `write_restored_kv` plus the per-`seq_id` bias table.
+     * The `llama.cpp` patch does not use it: it keeps the bias on the cell itself and
+     * calls the two steps separately, see `llama_context::photon2_restore_prefix`.
      */
     p2_status_t restore_prefix_for_slot(
         int32_t seq_id,

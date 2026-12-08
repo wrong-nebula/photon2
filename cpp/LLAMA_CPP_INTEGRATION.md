@@ -8,38 +8,51 @@ This directory provides a **zero-dependency C11 + C++17** upstream integration l
 | :--- | :--- |
 | `photon2_ggml_adapter.hpp` / `.cpp` | Full thread-safe C ABI lifecycle (`p2_cache_open`, `p2_radix_match`, `p2_scratchpad_fork`, `p2_scratchpad_promote_k8v4`, `p2_scratchpad_release`) + `photon2::GgmlKvBridge` (including `fork_and_restore_tiered` & ABI v1.1 `KvCodec` selection: `K8V4`, `K8V4_FWHT_V`, `K4V4_KVLINC`, `K4V4_FWHT_LUT`) + Tier 2 NVMe `.pk8v4` persistence. |
 | `llama_photon2_hook.hpp` / `.cpp` | High-level `photon2::LlamaPhoton2Hook`: stride-aware (`nb[0..3]`) GGML F16/F32 K/V capture & write-back (row-major K/V + transposed V), `apply_kq_mask_log_mass_bias`, zero-Python C++17 4-stage `ByteEngramScorer` over `p2_hash_bytes_64`, Block 0 sink pinning + right-neighbor guard, and `critical_layers` tiering. |
-| `patches/llama_cpp_photon2.patch` | Unified diff wiring `LLAMA_PHOTON2` into upstream `llama.cpp` (`CMakeLists.txt`, `src/CMakeLists.txt`, `src/llama-kv-cache.h/.cpp`, `src/llama-context.h/.cpp`). |
+| `patches/llama_cpp_photon2.patch` | Unified diff wiring `LLAMA_PHOTON2` into upstream `llama.cpp` (`CMakeLists.txt`, `src/CMakeLists.txt`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h/.cpp`, `src/llama-context.h/.cpp`). |
 | `scripts/apply_to_llama_cpp.sh` | One-command helper to symlink/copy `photon2` into `<llama.cpp>/third_party/photon2` and apply (or `--check` / `--reverse`) the patch. |
 | `CMakeLists.txt` | Builds static & shared `libphoton2_ggml` (`photon2::ggml`) + CTest targets `test_ggml_adapter` and `test_llama_hook`. |
-| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (11 test suites total, verified under ASan/UBSan & TSan). |
+| `test_ggml_adapter.cpp` & `test_llama_hook.cpp` | Standalone zero-dependency C++17 verification suites (12 test suites total, verified under ASan/UBSan & TSan). |
+| `llama_e2e/` | `photon2-llama-e2e`: end-to-end check against a real GGUF model. Builds only inside a patched `llama.cpp` tree (section 3). |
 
 ## Architecture Overview
 
 ```text
-llama_context::decode (prompt tokens + active query)
-        │
-        ▼
-photon2::LlamaPhoton2Hook::restore_prefix_for_slot()
-        ├─ 1. p2_radix_match() [O(depth), left-aligned, trailing_window]
-        ├─ 2. ByteEngramScorer::select_evidence_blocks() [C++17 over p2_hash_bytes_64, zero Python]
-        │       ├─ 4-stage scoring (IDF -> 2-hop bridge -> ±3 proximity -> uncovered rescue)
-        │       ├─ Block 0 sink pinning + right-neighbor continuation guard
-        │       └─ Layer-Selective Retrieval Tiering (`critical_layers` vs sink+top-1 light tier)
-        ├─ 3. GgmlKvBridge::fork_and_restore_tiered() [single-pass NVMe .pk8v4 load + exact inclusion-exclusion]
-        ├─ 4. ggml_write_kv_slots() [nb[0..3] strided F16/F32 write into llama_kv_cache k/v]
-        └─ 5. Register per-seq_id `attn_log_mass_bias` -> llama_kv_cache::set_input_attn_mask()
-                └─ apply_kq_mask_log_mass_bias() adds log(m) to Semigroup cells, preserves -INF
+llama_context::photon2_commit_prefix (after the prompt was decoded)
+        ├─ 1. find the cell of every position of the sequence (llama_kv_cells)
+        ├─ 2. LlamaPhoton2Hook::capture_kv_cache_block() per layer and leaf block [strided F16/F32 read]
+        └─ 3. LlamaPhoton2Hook::commit_evaluated_prefix() [radix insert, Tier 2 encode, Byte-Engram index]
+
+llama_context::photon2_restore_prefix (before the prompt is decoded)
+        ├─ 1. LlamaPhoton2Hook::plan_prefix_restore()
+        │       ├─ p2_radix_match() [O(depth), left-aligned, trailing_window]
+        │       ├─ ByteEngramScorer::select_evidence_blocks() [C++17 over p2_hash_bytes_64, zero Python]
+        │       └─ GgmlKvBridge::fork_and_restore_tiered() [single-pass NVMe .pk8v4 load + exact inclusion-exclusion]
+        ├─ 2. LlamaPhoton2Hook::restored_cell_layout() [position, token and log(m) bias of every cell]
+        ├─ 3. llama_kv_cache::photon2_set_cells() [the cells replace the sequence in llama_kv_cells]
+        └─ 4. LlamaPhoton2Hook::write_restored_kv() [nb[0..3] strided F16/F32 write into the K/V tensors]
+
+llama_kv_cache::set_input_attn_mask (every decode)
+        └─ a visible cell gets its own bias instead of 0: log(m) for a pooled cell
 ```
 
 ## Status
 
-The patch is a real `git diff` against the upstream commit recorded in [`patches/LLAMA_CPP_COMMIT`](patches/LLAMA_CPP_COMMIT). At that commit it applies and reverses cleanly, and the `llama` target compiles with `-DLLAMA_PHOTON2=ON` (GCC 11, Linux aarch64, CPU backend) with no warnings in the touched files. Without the option the build is unchanged: every change is behind `LLAMA_USE_PHOTON2`.
+The patch is a real `git diff` against the upstream commit recorded in [`patches/LLAMA_CPP_COMMIT`](patches/LLAMA_CPP_COMMIT). At that commit it applies and reverses cleanly and the `llama` target compiles with `-DLLAMA_PHOTON2=ON`. Without the option the build is unchanged: every change is behind `LLAMA_USE_PHOTON2`. With the option, the state file format is the one of a stock build.
+
+What works, checked by `photon2-llama-e2e` on one small model (section 3):
+
+- **Commit.** `photon2_commit_prefix()` captures the K/V of a decoded prompt from the KV cache and stores its complete leaf blocks.
+- **Restore.** `photon2_restore_prefix()` writes a cached prefix back, registers its cells with their positions, and the next decode attends to them. Only the trailing tokens are decoded.
+- **`log(m)` bias.** A pooled cell carries its bias in the cell itself, so it reaches attention with and without flash attention and with the `kv_rows` mask, and it is gone as soon as the cell is removed or reused.
 
 Not done yet:
 
-- **Nothing in `llama.cpp` calls the hook.** There is no CLI or server flag and no public C API; a frontend has to call `llama_context::init_photon2_cache()` and `photon2_restore_prefix()` itself.
-- **Restored cells are not registered.** `photon2_restore_prefix()` writes K/V into the cache tensors but does not mark the cells as used in `llama_kv_cells`, so the attention mask still hides them. A restored prefix therefore has no effect on decoding until that is added.
-- **No GGUF model has been run through it.** There are no end-to-end TTFT, RAM or SSD numbers for `llama.cpp`.
+- **Nothing in `llama.cpp` calls it.** There is no CLI or server flag and no public C API; a frontend has to call the `llama_context` members itself, as the driver does.
+- **Only one model was run:** `stories15M-q4_0.gguf` (6 layers, 15M parameters), on the CPU backend (Apple M1, and Linux aarch64 with GCC 13) and on Metal (Apple M1). No CUDA or Vulkan, no chat model, no long context. The numbers in section 3 show that the mechanism works; they say nothing about answer quality on a real model.
+- **There are no TTFT, RAM or SSD benchmarks for `llama.cpp`.**
+- **Evidence selection sees token ids only.** `photon2_commit_prefix()` passes no block texts to the Byte-Engram index.
+- **A sequence with pooled cells cannot be saved.** `llama_state_*` fails for it (returns 0) instead of writing a state that would lose the bias.
+- **Backends that keep the KV cache outside host memory are not optimised.** Their K/V tensors are copied whole: read once per commit, read and written once per restore. This path is checked on Metal only.
 
 ## 1. Applying to Upstream `llama.cpp`
 
@@ -57,7 +70,7 @@ Check out the commit in `patches/LLAMA_CPP_COMMIT` first. Upstream changes these
 # Build llama.cpp with IPC-PHOTON v1 enabled
 cd /path/to/llama.cpp
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_PHOTON2=ON
-cmake --build build --parallel
+cmake --build build --parallel 4
 ```
 
 Pass `--copy` to vendor `include/`, `csrc/`, and `cpp/` instead of symlinking, or `--reverse` to cleanly revert the patch and remove `third_party/photon2`.
@@ -108,74 +121,110 @@ if (!ctx->init_photon2_cache(hcfg)) {
 - every layer has K and V storage with the same `n_head_kv` and head dimension;
 - K and V are both `GGML_TYPE_F16` or both `GGML_TYPE_F32` (no quantized KV cache);
 - the cache stores no Hadamard-rotated K or V (`k_rot` / `v_rot` are unset);
-- `critical_layers` is empty. `llama.cpp` builds one attention mask per graph and shares it across layers, so per-layer slot counts cannot be expressed.
+- `critical_layers` is empty. `llama.cpp` keeps one set of cells and one attention mask for all layers, so per-layer slot counts cannot be expressed;
+- the model has one position per token, no ALiBi and no per-layer token embeddings (`ple_n_heads == 0`): a pooled cell has one position, no distance to the query and no token;
+- `cache_cfg.rope_layout` is `P2_ROPE_POST` (the default). The KV cache holds keys after RoPE, and they are stored and restored as they are.
 
-### Hook B: Strided GGML KV Capture & Commit (`src/llama-kv-cache.cpp` / `src/llama-context.cpp`)
-
-`ggml_tensor_to_view(const ggml_tensor * t, GgmlTensorView * out, void * host_buf)` copies GGML's `type`, `ne[0..3]`, and byte strides `nb[0..3]` for `GGML_TYPE_F16` or `GGML_TYPE_F32` tensors. That is the right view for the row-major `[n_embd_k_gqa, kv_size, n_stream]` layout. The transposed V cache (`v_trans == true`, flash attention off) is allocated with the same `ne` but addressed as `[kv_size, n_embd_v_gqa, n_stream]`, so its view needs `ne[0]` and `ne[1]` swapped and `nb[1] = nb[0] * ne[0]`; `photon2_kv_view()` in the patch does this. Capture is not wired into the patch yet:
+### Hook B: Capture & Commit (`llama_context::photon2_commit_prefix`)
 
 ```cpp
-for (uint32_t il = 0; il < n_layers; ++il) {
-    photon2::GgmlTensorView k_view{}, v_view{};
-    photon2::ggml_tensor_to_view(kv->get_k_storage(il), &k_view, host_k[il].data());
-    photon2::ggml_tensor_to_view(kv->get_v_storage(il), &v_view, host_v[il].data());
-    for (uint32_t b = 0; b < n_complete_blocks; ++b) {
-        hook->capture_kv_cache_block(il, b, k_view, v_view, b * leaf_tok, leaf_tok, stream_idx);
-    }
-}
-hook->commit_evaluated_prefix(ns_hash, prompt_tokens, n_prompt_tokens, &optional_block_texts);
+// after llama_decode() of prompt_tokens[0, n_prompt_tokens) at positions 0 .. n_prompt_tokens - 1
+uint32_t n_committed = 0;
+const int32_t st = ctx->photon2_commit_prefix(seq_id, ns_hash, prompt_tokens, n_prompt_tokens, &n_committed);
+// st == P2_OK: prompt_tokens[0, n_committed) is in the photon2 cache
 ```
 
-### Hook C: Zero-Python Fork-on-Query Restore & Layer-Selective Tiering
+It waits for pending computations (`synchronize()`), reads the sequence's cells from `llama_kv_cells`, and captures a leaf block only if its cells are contiguous, sit at the block's positions, hold exactly `prompt_tokens[pos]`, carry no bias and have no pending position shift. Blocks that are already in the photon2 cache need no capture, so a prefix that was restored with pooled cells can be committed again and stays as long as it was. The committed prefix is made of whole leaf blocks, and nothing is committed for a prompt shorter than `min_prefix_tokens`. `trailing_window` applies at restore: a match never covers the last `trailing_window` tokens of the prompt.
 
-The patch adds `llama_context::photon2_restore_prefix()`, which builds the K/V views, calls `restore_prefix_for_slot()` and uploads the result. Tensors in host buffers are written in place; others go through one `ggml_backend_tensor_get` / `ggml_backend_tensor_set` round trip per tensor.
+`ggml_tensor_to_view()` copies GGML's `type`, `ne[0..3]` and byte strides `nb[0..3]`. That is the right view for the row-major `[n_embd_gqa, kv_size, n_stream]` layout. The transposed V cache (`v_trans == true`, flash attention off) is allocated with the same `ne` but addressed as `[kv_size, n_embd_v_gqa, n_stream]`, so the patch swaps `ne[0]` and `ne[1]` and sets `nb[1] = nb[0] * ne[0]` for it.
+
+### Hook C: Fork-on-Query Restore (`llama_context::photon2_restore_prefix`)
 
 ```cpp
 photon2::SlotRestoreResult res{};
 const int32_t st = ctx->photon2_restore_prefix(
     seq_id, ns_hash, prompt_tokens, n_prompt_tokens,
-    active_query_text, active_query_tokens, n_query_tokens,
-    /*dst_cell_offset=*/0, &res);
+    active_query_text, active_query_tokens, n_query_tokens, &res);
 
 if (st == P2_OK && res.hit) {
-    // Intended next step: evaluate only the trailing `res.match.recompute_tokens` tokens.
-    // Not possible yet: the restored cells are not registered in llama_kv_cells (see Status).
+    // seq_id holds positions 0 .. res.match.matched_tokens - 1:
+    // decode prompt_tokens[matched_tokens, n_prompt_tokens) at positions matched_tokens ..
+} else {
+    // miss: seq_id is unchanged. Error after a hit: seq_id is empty. Decode the whole prompt.
 }
 ```
 
-In the standalone hook (not through the `llama.cpp` patch, see Hook A), when `critical_layers` is populated:
-- Critical retrieval layers restore `sink + top-K + right-neighbor` raw tokens + exact inclusion-exclusion residual Semigroup background.
-- Non-critical layers restore ONLY `sink + top-1` raw tokens + matched exact inclusion-exclusion residual Semigroup background, reducing total KV slots across the model while preserving exact token mass on **every** layer (`sum(bg_mass) + raw_tokens == matched_tokens`) with a single pass over Tier 2 NVMe `.pk8v4` files.
+On a hit the restored prefix **replaces** the sequence, like `llama_state_seq_set_data()` does. Each layer gets the same cells, in this order:
 
-### Hook D: Attention Mask `log(m)` Bias Injection (`src/llama-kv-cache.cpp` -> `llama_kv_cache::set_input_attn_mask`)
+| Cells | Content | Position | Token | Bias |
+| :--- | :--- | :--- | :--- | :--- |
+| pooled (first) | mean K/V of the leaf blocks that were not picked for the query | last position of the highest block the cell stands for | `LLAMA_TOKEN_NULL` | `log(m)`, `m` = tokens it stands for |
+| raw | K/V of the picked leaf blocks, in prompt order | the position the token was decoded at | the prompt token | 0 |
 
-At the end of `llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn)`, after upstream has filled the mask `[n_kv, n_tokens / n_stream, 1, n_stream]` (F16 or F32, always in a host buffer, so it is edited in place):
+Every matched token is in exactly one cell, so the highest position is always `matched_tokens - 1`, `llama_memory_seq_pos_max()` returns it, and the next token goes to `matched_tokens`: decoding continues as if the prefix had been decoded. A causal mask shows a pooled cell only to tokens that come after everything it summarises. Several cells can share a position range (a pooled cell and the raw blocks inside its span), which `llama_kv_cells` allows.
+
+The cells are taken as one contiguous run (`llama_kv_cache::photon2_set_cells()`); if the cache has no such run the call returns `P2_ERR_OUT_OF_MEMORY` and leaves the sequence empty. Tensors in host buffers are written in place; others go through a `ggml_backend_tensor_get` / `ggml_backend_tensor_set` round trip of the whole tensor.
+
+Layer-Selective Retrieval Tiering (`critical_layers`) restores different slots per layer. That works in the standalone hook (`restore_prefix_for_slot()`, which also keeps a per-sequence bias table for `inject_kq_mask_bias()`), but not through the patch (Hook A).
+
+### Hook D: Attention `log(m)` Bias (`llama_kv_cell_ext::bias`, `llama_kv_cache::set_input_attn_mask`)
+
+The bias is a field of the cell (`llama_kv_cell_ext`), next to the 2D position and the token id that upstream keeps there. Upstream already resets, copies and shares that struct together with the cell (`seq_rm`, `seq_cp`, `seq_keep`, `clear`, cell reuse), so a bias cannot outlive its cell or apply to another sequence's cell. Where upstream writes `0` into the mask for a visible cell, the patch writes the cell's bias if it is not 0:
 
 ```cpp
-// row i of the mask is token i of the ubatch, for any number of streams
-photon2::GgmlTensorView mask_view{};
-mask_view.dtype = dst->type == GGML_TYPE_F16 ? photon2::GgmlKvDtype::F16 : photon2::GgmlKvDtype::F32;
-mask_view.ne[0] = n_kv;
-mask_view.ne[1] = n_tokens;
-mask_view.nb[0] = dst->nb[0];
-mask_view.nb[1] = dst->nb[1];
-mask_view.data  = dst->data;
-
-// one call per run [i0, i1) of tokens of the same sequence
-photon2_hook->inject_kq_mask_bias(seq_id, /*layer_idx=*/0, mask_view, i1 - i0, i0);
+data[idst + c] = mask_keep;
+#ifdef LLAMA_USE_PHOTON2
+if (const float bias = cells.ext_get(j).bias; bias != 0.0f) {
+    data[idst + c] = llama_cast<T>(bias);
+}
+#endif
 ```
 
-The bias of layer 0 stands for all layers because the mask is shared. Masks that address a subset of cells through `attn_mask.rows` are skipped with a one-time warning, since the bias is addressed by cell.
+This one place serves both mask layouts (per cell and `kv_rows`), F16 and F32 masks, and all layers, and needs **no custom CUDA/Metal/Vulkan attention kernel**: the mask is already additive. The bias is not written to state files, which keeps their format; saving a sequence that has pooled cells throws instead.
 
-`apply_kq_mask_log_mass_bias` adds `log(mass_s)` only to finite visible Semigroup columns (`0.0f` for promoted raw tokens) and leaves `-INFINITY` causal/padding cells untouched, requiring **zero custom CUDA/Metal/Vulkan attention kernels**.
+## 3. End-to-End Check on a GGUF Model
 
-## 3. Standalone Build & Verified Test Outputs
+`photon2-llama-e2e` decodes a prompt, commits it, and compares the logits of the trailing tokens after a restore with the logits after the exact prefix. It also checks that a pooled restore differs from the same cells without bias, that state saving is refused for pooled cells, that decoding continues at `matched_tokens`, and that no bias is left once the sequence is removed.
+
+```bash
+cmake -S /path/to/llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_PHOTON2=ON
+cmake --build build --target photon2-llama-e2e --parallel 4
+./build/bin/photon2-llama-e2e -m stories15M-q4_0.gguf   # ggml-org/models on Hugging Face, 19 MB
+```
+
+Measured with `stories15M-q4_0.gguf` on the CPU backend (Apple M1, `--n-gpu-layers 0`, F16 KV cache, flash attention on, codec `k8v4_fwht_v`). The prompt has 472 tokens (456 document + 16 query); with 32-token leaf blocks and a 16-token trailing window, 448 tokens (14 blocks) are committed and 24 are decoded after a restore. KL is against the decode after the exact prefix, mean over those 24 tokens:
+
+| Prefix of the 24 trailing tokens | Cells | Mean KL | Max KL | Top-1 agreement |
+| :--- | ---: | ---: | ---: | ---: |
+| none | 0 | 3.7775 | 12.0037 | 25.0% |
+| restored, all 14 blocks raw | 448 | 0.0144 | 0.0765 | 83.3% |
+| restored, 5 blocks raw + 3 pooled cells with `log(m)` bias | 163 | 0.4962 | 1.5122 | 79.2% |
+| same 163 cells, bias removed | 163 | 0.6596 | 1.5866 | 79.2% |
+
+The all-raw row is the loss of the Tier 2 codec alone on this model. The pooled rows show that the bias reaches attention; a model this small, run far beyond its 128-token training context, is no measure of how well pooling preserves answers.
+
+The all-raw restore in other configurations, same prompt:
+
+| Configuration | Mean KL | Max KL | Top-1 agreement |
+| :--- | ---: | ---: | ---: |
+| flash attention off (transposed V) | 0.0134 | 0.0566 | 83.3% |
+| unified KV cache (`kv_rows` mask) | 0.0144 | 0.0765 | 83.3% |
+| F32 KV cache, unified | 0.0149 | 0.0887 | 91.7% |
+| codec `k4v4_kvlinc` | 0.0229 | 0.0831 | 87.5% |
+| Tier 2 files on SSD (`--ssd-dir`), unified | 0.0144 | 0.0765 | 83.3% |
+| Metal, KV cache on the GPU | 0.0127 | 0.0708 | 91.7% |
+| Metal, unified KV cache (`kv_rows` mask) | 0.0127 | 0.0708 | 91.7% |
+| Metal, flash attention off | 0.0133 | 0.0797 | 91.7% |
+
+All checks of the driver pass in each of these. The default configuration and the flash-off, unified and `k4v4_kvlinc` rows also pass on Linux aarch64 (GCC 13, CPU). On Metal the pooled restore gives mean KL 0.505 with the bias and 0.672 without. Decoding the whole prompt as one batch instead of two differs from the reference by a mean KL of 0.000017 on the M1 CPU backend with flash attention and by 0 elsewhere, which is the noise floor of the comparison.
+
+## 4. Standalone Build & Verified Test Outputs
 
 ### Via CMake + CTest
 
 ```bash
 cmake -S cpp -B build-photon2 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-photon2 --parallel
+cmake --build build-photon2 --parallel 4
 ctest --test-dir build-photon2 --output-on-failure
 ```
 
@@ -211,12 +260,15 @@ c++ -std=c++17 -O3 -Wall -Wextra -Werror -pthread -Iinclude -Icpp \
 [PASS] Test 3: Pre-RoPE order-independent reuse (content-reuse@384 K_cos=0.999987, scratchpad-promote@512 K_cos=0.999986 > 0.9999)
 [PASS] Test 4: Semigroup merge, Zero-Breaker audit (0/1024 violations), & inclusion-exclusion (max_diff=5.96e-08)
 [PASS] Test 5: Concurrent 4-thread fork/promote/release safety (160 isolated scratchpad cycles, active=0, ssd_reads=320)
-ALL 5 C++17 GGML ADAPTER TEST SUITES PASSED (0 warnings, 0 failures).
+[PASS] Test 6: C++17 Tier 2 v2 codecs (K8V4_FWHT_V V_MSE 0.1448->0.0307, K4V4_KVLINC K_cos=0.99919, SSD=70720B vs K8V4=106560B, Pre-RoPE + tamper-checked)
+ALL 6 C++17 GGML ADAPTER TEST SUITES PASSED (0 warnings, 0 failures).
 
 === IPC-PHOTON v1 Upstream llama.cpp / GGML Hook Integration Tests ===
-[PASS] Test 1: Strided GGML F16 row-major K & transposed V capture/writeback (K_cos=0.999985 > 0.9999, V_cos=0.995153 > 0.995, 0xA5 padding canaries intact)
+[PASS] Test 1: Strided GGML F16 row-major K & transposed V capture/writeback (K_cos=0.999985 > 0.9999, V_cos=0.995463 > 0.995, 0xA5 padding canaries intact)
 [PASS] Test 2: Zero-Python C++17 Byte-Engram (needle=#9, right-neighbor=#10, sink=#0, 2-hop #5->#12, token-ID=#13)
 [PASS] Test 3: Layer-Selective Tiering & kq_mask log(m) bias (crit=228 slots, non-crit=68 slots, reduction=52.6%, mass=512.0/512.0 on all 8 layers, single-pass ssd_reads=7)
-[PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety (100 isolated cycles, active_scratchpads=0, canaries intact)
-ALL 4 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).
+[PASS] Test 4: Concurrent 4-slot x 4-stream llama.cpp hook thread safety + runtime_profile_id isolation (100 isolated cycles, active_scratchpads=0, canaries intact)
+[PASS] Test 5: llama.cpp hook K4V4_KVLINC SSD compression & strided F16 fidelity (SSD -33.6%, K_cos=0.99812, V_cos=0.99540, default=K8V4_FWHT_V, canaries intact)
+[PASS] Test 6: restored cell layout (256 tokens -> 66 cells: 2 pooled + 64 raw, highest position 255; wide selection -> 256 cells, 0 pooled)
+ALL 6 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).
 ```

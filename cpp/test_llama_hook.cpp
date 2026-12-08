@@ -14,6 +14,8 @@
  *   4. Exact per-layer inclusion-exclusion mass conservation + Layer-Selective Retrieval
  *      Tiering (`critical_layers`) KV slot reduction & single-pass NVMe reads
  *   5. Concurrent multi-slot (`llama_seq_id` x 4 streams) thread safety under 4 threads
+ *   6. Cell metadata of a restored prefix (`restored_cell_layout`): positions, tokens,
+ *      `log(m)` bias and token mass, as the `llama.cpp` patch registers them
  */
 
 #include "llama_photon2_hook.hpp"
@@ -983,6 +985,208 @@ bool test_llama_hook_k4v4_kvlinc_ssd_savings_and_fidelity() {
     return true;
 }
 
+/* ---------- Test 6: Cell Metadata of a Restored Prefix (plan / layout / write) ---------- */
+
+bool test_restored_cell_layout() {
+    constexpr uint32_t n_layers = 3u;
+    constexpr uint32_t h_kv = 2u;
+    constexpr uint32_t head_dim = 32u;
+    constexpr uint32_t gqa_dim = h_kv * head_dim;
+    constexpr uint32_t leaf_tok = 32u;
+    constexpr uint32_t n_blocks = 8u; /* 256 tokens = 2 superblocks of 128 tokens */
+    constexpr uint32_t n_cached = n_blocks * leaf_tok;
+    constexpr uint32_t n_query = 12u; /* trailing tokens that are never restored */
+    constexpr uint32_t n_prompt = n_cached + n_query;
+    constexpr uint32_t kv_size = 320u;
+    constexpr uint32_t cell_offset = 5u;
+
+    photon2::LlamaHookConfig hcfg{};
+    hcfg.cache_cfg = photon2::default_cache_config();
+    hcfg.cache_cfg.min_prefix_tokens = 64u;
+    hcfg.cache_cfg.trailing_window = 8u;
+    hcfg.cache_cfg.leaf_block_tokens = leaf_tok;
+    hcfg.cache_cfg.super_block_tokens = 128u;
+    hcfg.cache_cfg.k8v4_group_size = 32u;
+    hcfg.shape = {n_layers, h_kv, head_dim, 10000.0f};
+    hcfg.kv_dtype = photon2::GgmlKvDtype::F32;
+    hcfg.k_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.v_layout = photon2::KvTensorLayout::LlamaRowMajor;
+    hcfg.retrieval.top_k = 1u;
+    hcfg.retrieval.pin_sink_block = true;
+    hcfg.retrieval.expand_right_neighbor = false;
+
+    photon2::LlamaPhoton2Hook hook(hcfg);
+    CHECK_TRUE(hook.is_ready(), "hook should initialize cleanly");
+
+    std::vector<PaddedGgmlBuffer> k_bufs, v_bufs;
+    std::vector<photon2::GgmlTensorView> k_views, v_views;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        k_bufs.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 16u, 0u);
+        v_bufs.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 16u, 0u);
+        k_views.push_back(k_bufs.back().view);
+        v_views.push_back(v_bufs.back().view);
+    }
+
+    const size_t blk_elems = static_cast<size_t>(h_kv) * leaf_tok * head_dim;
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto k = make_synthetic(blk_elems, 6000u + b * 31u + l * 5u, 1.0f);
+            auto v = make_synthetic(blk_elems, 7000u + b * 43u + l * 3u, 1.0f);
+            CHECK_TRUE(photon2::ggml_write_kv_slots(k_bufs[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.k_layout, k.data()) == P2_OK,
+                       "write K failed");
+            CHECK_TRUE(photon2::ggml_write_kv_slots(v_bufs[l].view, h_kv, head_dim, b * leaf_tok,
+                                                    leaf_tok, 0u, hcfg.v_layout, v.data()) == P2_OK,
+                       "write V failed");
+            CHECK_TRUE(hook.capture_kv_cache_block(l, b, k_bufs[l].view, v_bufs[l].view,
+                                                   b * leaf_tok, leaf_tok, 0u) == P2_OK,
+                       "capture block failed");
+        }
+    }
+
+    std::vector<int32_t> tokens(n_prompt);
+    for (uint32_t i = 0; i < n_prompt; ++i) tokens[i] = 900 + static_cast<int32_t>(i * 3u);
+    std::vector<std::string> block_texts(n_blocks, "Routine telemetry log entry without alerts.");
+    block_texts[0] = "System control plane sink block.";
+    block_texts[5] = "Beacon Halcyon-31 unlock phrase is QUARTZ-5520.";
+
+    const photon2::Hash128 ns = photon2::make_namespace_hash("cell-layout", "v1");
+    const p2_radix_node_t *tip = nullptr;
+    CHECK_TRUE(hook.commit_evaluated_prefix(ns, tokens.data(), n_prompt, &block_texts, &tip) == P2_OK,
+               "commit_evaluated_prefix failed");
+    CHECK_TRUE(photon2::radix_node_end_token(tip) == n_cached,
+               "the committed prefix is the whole leaf blocks of the prompt");
+    CHECK_TRUE(photon2::radix_node_end_token(nullptr) == 0u, "no node means no committed token");
+
+    /* Plan only: nothing is written into a KV tensor, and no per-sequence state is kept */
+    photon2::SlotRestoreResult res{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt,
+                                        "What is the Beacon Halcyon-31 unlock phrase?", nullptr, 0u,
+                                        &res) == P2_OK,
+               "plan_prefix_restore failed");
+    CHECK_TRUE(res.hit && res.match.matched_tokens == n_cached, "expected a hit on all 8 blocks");
+    CHECK_TRUE(res.full_promoted_blocks.size() == 2u && res.full_promoted_blocks[0] == 0u &&
+                   res.full_promoted_blocks[1] == 5u,
+               "expected sink block 0 + needle block 5");
+    CHECK_TRUE(hook.active_slot_kv_count(0, 0u) == 0u, "a plan must not register a sequence");
+
+    std::vector<photon2::RestoredCell> cells;
+    CHECK_TRUE(hook.restored_cell_layout(res, tokens.data(), n_prompt, &cells) == P2_OK,
+               "restored_cell_layout failed");
+
+    const photon2::LayerRestoredKv &layer0 = res.restored_ctx.layers[0];
+    const uint32_t n_bg = layer0.n_background_slots;
+    CHECK_TRUE(n_bg >= 1u && cells.size() == n_bg + 2u * leaf_tok,
+               "pooled slots plus two raw blocks of 32 cells");
+    CHECK_TRUE(cells.size() == res.per_layer_kv_slots[0], "one cell per restored KV slot");
+
+    std::vector<uint32_t> covered(n_cached, 0u);
+    uint64_t mass = 0u;
+    int32_t max_pos = -1;
+    for (uint32_t c = 0; c < n_bg; ++c) {
+        const photon2::SemigroupSlot &slot = layer0.background_slots[c];
+        const uint32_t last_block =
+            *std::max_element(slot.block_indices.begin(), slot.block_indices.end());
+        CHECK_TRUE(cells[c].pos == static_cast<int32_t>((last_block + 1u) * leaf_tok - 1u),
+                   "a pooled cell sits at the last position of the highest block it stands for");
+        CHECK_TRUE(cells[c].token == -1, "a pooled cell has no token");
+        CHECK_TRUE(cells[c].n_tokens == slot.block_indices.size() * leaf_tok,
+                   "a pooled cell stands for whole blocks");
+        CHECK_TRUE(std::fabs(cells[c].log_mass_bias -
+                             std::log(static_cast<float>(cells[c].n_tokens))) < 1e-5f,
+                   "a pooled cell carries log(m) of the tokens it stands for");
+        for (uint32_t blk : slot.block_indices) {
+            CHECK_TRUE(blk != 0u && blk != 5u, "a promoted block must not be pooled as well");
+            for (uint32_t t = 0; t < leaf_tok; ++t) ++covered[blk * leaf_tok + t];
+        }
+        mass += cells[c].n_tokens;
+        max_pos = std::max(max_pos, cells[c].pos);
+    }
+    const uint32_t raw_blocks[2] = {0u, 5u};
+    for (uint32_t r = 0; r < 2u; ++r) {
+        for (uint32_t t = 0; t < leaf_tok; ++t) {
+            const photon2::RestoredCell &cell = cells[n_bg + r * leaf_tok + t];
+            const uint32_t pos = raw_blocks[r] * leaf_tok + t;
+            CHECK_TRUE(cell.pos == static_cast<int32_t>(pos), "a raw cell keeps its prompt position");
+            CHECK_TRUE(cell.token == tokens[pos], "a raw cell keeps its prompt token");
+            CHECK_TRUE(cell.log_mass_bias == 0.0f && cell.n_tokens == 1u,
+                       "a raw cell stands for itself, without bias");
+            ++covered[pos];
+            mass += 1u;
+            max_pos = std::max(max_pos, cell.pos);
+        }
+    }
+    CHECK_TRUE(mass == n_cached, "the cells stand for every matched token");
+    CHECK_TRUE(std::all_of(covered.begin(), covered.end(), [](uint32_t n) { return n == 1u; }),
+               "every matched token is in exactly one cell");
+    CHECK_TRUE(max_pos == static_cast<int32_t>(n_cached) - 1,
+               "the highest position is matched_tokens - 1, so the next token goes to matched_tokens");
+
+    /* The tensors get the same slots, in the same order as the cells */
+    std::vector<PaddedGgmlBuffer> dst_k, dst_v;
+    std::vector<photon2::GgmlTensorView> dst_k_views, dst_v_views;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        dst_k.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 16u, 0u);
+        dst_v.emplace_back(photon2::GgmlKvDtype::F32, gqa_dim, kv_size, 1, 16u, 0u);
+        dst_k_views.push_back(dst_k.back().view);
+        dst_v_views.push_back(dst_v.back().view);
+    }
+    CHECK_TRUE(hook.write_restored_kv(res, dst_k_views, dst_v_views, cell_offset, 0u) == P2_OK,
+               "write_restored_kv failed");
+    CHECK_TRUE(hook.active_slot_kv_count(0, 0u) == 0u, "a write must not register a sequence");
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        CHECK_TRUE(dst_k[l].verify_canary_intact() && dst_v[l].verify_canary_intact(),
+                   "destination tensor padding canary was clobbered");
+        std::vector<float> want_k, got_k;
+        CHECK_TRUE(photon2::ggml_extract_kv_block(k_bufs[l].view, h_kv, head_dim, 5u * leaf_tok,
+                                                  leaf_tok, 0u, hcfg.k_layout, &want_k) == P2_OK,
+                   "extract captured K failed");
+        CHECK_TRUE(photon2::ggml_extract_kv_block(dst_k[l].view, h_kv, head_dim,
+                                                  cell_offset + n_bg + leaf_tok, leaf_tok, 0u,
+                                                  hcfg.k_layout, &got_k) == P2_OK,
+                   "extract restored K failed");
+        CHECK_TRUE(cosine_similarity(want_k, got_k) > 0.999,
+                   "block 5 must land in the cells that carry its positions");
+    }
+
+    /* Refusals: a miss, a prompt shorter than the match, and layers with different slots */
+    std::vector<photon2::RestoredCell> none;
+    photon2::SlotRestoreResult miss{};
+    CHECK_TRUE(hook.restored_cell_layout(miss, tokens.data(), n_prompt, &none) == P2_ERR_INVALID_ARG,
+               "a miss has no cells");
+    CHECK_TRUE(hook.restored_cell_layout(res, tokens.data(), n_cached - 1u, &none) ==
+                   P2_ERR_INVALID_ARG && none.empty(),
+               "the prompt must hold every matched token");
+    photon2::SlotRestoreResult uneven = res;
+    uneven.restored_ctx.layers[1].promoted_block_indices.pop_back();
+    CHECK_TRUE(hook.restored_cell_layout(uneven, tokens.data(), n_prompt, &none) ==
+                   P2_ERR_INVALID_ARG,
+               "one set of cells cannot serve layers that restore different slots");
+
+    /* A wider selection, changed at runtime, turns every block into raw cells */
+    photon2::EvidenceSelectionOptions all = hcfg.retrieval;
+    all.top_k = n_blocks;
+    hook.set_retrieval_options(all);
+    photon2::SlotRestoreResult res_all{};
+    CHECK_TRUE(hook.plan_prefix_restore(ns, tokens.data(), n_prompt, "", tokens.data(), n_cached,
+                                        &res_all) == P2_OK && res_all.hit,
+               "plan with the prefix tokens as query failed");
+    std::vector<photon2::RestoredCell> cells_all;
+    CHECK_TRUE(hook.restored_cell_layout(res_all, tokens.data(), n_prompt, &cells_all) == P2_OK,
+               "restored_cell_layout for the wide selection failed");
+    const uint32_t n_bg_all = res_all.restored_ctx.layers[0].n_background_slots;
+    CHECK_TRUE(cells_all.size() >= cells.size(), "a wider selection cannot restore fewer cells");
+    for (size_t c = n_bg_all + 1u; c < cells_all.size(); ++c) {
+        CHECK_TRUE(cells_all[c].pos > cells_all[c - 1u].pos, "raw cells are in prompt order");
+    }
+
+    std::cout << "[PASS] Test 6: restored cell layout (" << n_cached << " tokens -> " << cells.size()
+              << " cells: " << n_bg << " pooled + " << 2u * leaf_tok << " raw, highest position "
+              << max_pos << "; wide selection -> " << cells_all.size() << " cells, " << n_bg_all
+              << " pooled)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -993,11 +1197,12 @@ int main() {
     if (!test_layer_selective_tiering_and_kq_mask()) ok = false;
     if (!test_concurrent_multislot_hook_safety()) ok = false;
     if (!test_llama_hook_k4v4_kvlinc_ssd_savings_and_fidelity()) ok = false;
+    if (!test_restored_cell_layout()) ok = false;
 
     if (!ok || g_failures > 0) {
         std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";
         return 1;
     }
-    std::cout << "ALL 5 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
+    std::cout << "ALL 6 LLAMA.CPP HOOK INTEGRATION TEST SUITES PASSED (0 warnings, 0 failures).\n";
     return 0;
 }
