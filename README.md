@@ -168,6 +168,7 @@ Using the same append-only 4-zone prefix layout across local and cloud turns (`p
 | [`src/photon2/router.py`](src/photon2/router.py) | Hybrid Router (`< 2,050` local deflection, Prime-Then-Parallel fan-out, privacy guard, escalation) |
 | [`src/photon2/server.py`](src/photon2/server.py) & [`dashboard.py`](src/photon2/dashboard.py) | Zero-dependency HTTP/SSE Gateway and Live Telemetry Web Dashboard |
 | [`scripts/eval_pretrained_hf.py`](scripts/eval_pretrained_hf.py), [`eval_kv_codec_ab.py`](scripts/eval_kv_codec_ab.py) & [`eval_mlx_proxy.py`](scripts/eval_mlx_proxy.py) | Reproducible pretrained HuggingFace, Tier 2 KV codec A/B, and MLX proxy evaluation scripts |
+| [`docs/nefon_comparison.md`](docs/nefon_comparison.md) & [`scripts/run_colab_nefon_eval.py`](scripts/run_colab_nefon_eval.py) | Nefon (an unrelated project with a prefill adapter also called PHOTON) measured on an A100 against its model card |
 
 ## License & Intellectual Property Notice
 
